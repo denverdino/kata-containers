@@ -11,15 +11,24 @@ use agent::{
 };
 use anyhow::{ensure, Context, Result};
 use kata_types::config::Agent as AgentConfig;
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 use tokio::time::{timeout_at, Instant};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut arguments = std::env::args().skip(1);
+    ensure!(
+        arguments.next().as_deref() == Some("--agent-address"),
+        "usage: snapshot-probe --agent-address hvsock://ABSOLUTE_SOCKET [--verify-frozen|--thaw] SANDBOX_ID TASK_ID..."
+    );
+    let address = arguments.next().context("missing Agent address")?;
+    let socket = address
+        .strip_prefix("hvsock://")
+        .context("qualification requires a hybrid-vsock Agent address")?;
+    ensure!(Path::new(socket).is_absolute(), "Agent socket must be absolute");
     let first = arguments
         .next()
-        .context("usage: snapshot-probe [--verify-frozen|--thaw] SANDBOX_ID TASK_ID...")?;
+        .context("missing probe mode or sandbox ID")?;
     let verify_only = first == "--verify-frozen";
     let thaw_only = first == "--thaw";
     let sandbox_id = if verify_only || thaw_only {
@@ -28,10 +37,6 @@ async fn main() -> Result<()> {
         first
     };
     kata_sys_util::validate::verify_id(&sandbox_id)?;
-    let address = format!(
-        "hvsock://{}",
-        hypervisor::utils::get_hvsock_path(&sandbox_id)
-    );
     let tasks: Vec<_> = arguments.collect();
     ensure!(!tasks.is_empty(), "probe needs a nonempty task inventory");
     for task in &tasks {
