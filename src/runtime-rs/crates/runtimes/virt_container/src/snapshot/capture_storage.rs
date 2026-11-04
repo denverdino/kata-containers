@@ -555,4 +555,200 @@ mod tests {
         // released its output descriptors before capture returned.
         drop(_mount);
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires GNU dynamic linking and a C compiler"]
+    fn checkpoint_storage_capture_io_faults_keep_previous_snapshot_restorable() {
+        use std::process::Command;
+
+        const TEST: &str = "snapshot::capture_storage::tests::checkpoint_storage_capture_io_faults_keep_previous_snapshot_restorable";
+        const CHILD: &str = "KATA_STORAGE_IO_FAULT_CHILD";
+
+        fn storage(directory: &Path) -> BoundStoragePlan {
+            let plan = StoragePlan {
+                version: 1,
+                activation_id: "activation".into(),
+                fidelity: Fidelity::Memory,
+                resources: vec![
+                    declaration(
+                        "root",
+                        StorageKind::Rootfs,
+                        StoragePolicy::Private,
+                        &["main"],
+                    ),
+                    declaration(
+                        "data",
+                        StorageKind::Volume,
+                        StoragePolicy::Private,
+                        &["main"],
+                    ),
+                ],
+            };
+            BoundStoragePlan::resolve(
+                &plan,
+                &["main".into()],
+                vec![(
+                    "main".into(),
+                    vec![
+                        binding("root", "/", &directory.join("root")),
+                        binding("data", "/data", &directory.join("data")),
+                    ],
+                )],
+            )
+            .unwrap()
+        }
+
+        if let Some(directory) = std::env::var_os(CHILD) {
+            let directory = PathBuf::from(directory);
+            let mode = std::env::var("KATA_STORAGE_IO_FAULT_MODE").unwrap();
+            let target = directory.join(&mode);
+            let error = storage(&directory)
+                .capture(
+                    &SnapshotSource::open(&target, false).unwrap(),
+                    Fidelity::Memory,
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .unwrap_err();
+            let message = format!("{error:#}");
+            if mode == "deadline" {
+                assert!(message.contains("deadline"), "{}", message);
+            } else {
+                assert!(
+                    message.contains(&format!("os error {}", libc::EIO)),
+                    "{}",
+                    message
+                );
+                if mode == "fsync" {
+                    assert!(
+                        message.contains("sync captured filesystem archive"),
+                        "{}",
+                        message
+                    );
+                }
+                // A sibling archive must have finished even though the rootfs
+                // writer failed. Capture must join it before reporting error.
+                let restored = target.join("joined-volume");
+                fs::create_dir(&restored).unwrap();
+                archive::extract(
+                    &mut File::open(target.join("fs/data.tar")).unwrap(),
+                    &SnapshotSource::open(&restored, false).unwrap(),
+                    false,
+                    Instant::now() + Duration::from_secs(10),
+                )
+                .unwrap();
+                assert_eq!(
+                    fs::read(restored.join("bytes")).unwrap(),
+                    vec![0x77; 512 * 1024]
+                );
+            }
+            assert!(fs::metadata(target.join("rootfs/root.tar")).unwrap().len() > 0);
+            assert!(!fs::read(target.join("fault.marker")).unwrap().is_empty());
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["root", "data", "previous", "write", "fsync", "deadline"] {
+            fs::create_dir(directory.path().join(name)).unwrap();
+        }
+        fs::create_dir(directory.path().join("root/data")).unwrap();
+        fs::write(directory.path().join("root/bytes"), vec![0x35; 256 * 1024]).unwrap();
+        fs::write(directory.path().join("data/bytes"), vec![0x46; 512 * 1024]).unwrap();
+        let previous = directory.path().join("previous");
+        let records = storage(directory.path())
+            .capture(
+                &SnapshotSource::open(&previous, false).unwrap(),
+                Fidelity::Memory,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap();
+        assert_eq!(records.len(), 2);
+        let preserved: Vec<_> = records
+            .iter()
+            .map(|record| {
+                let file = previous.join(&record.path);
+                let metadata = fs::metadata(&file).unwrap();
+                (
+                    file,
+                    metadata.ino(),
+                    fs::read(previous.join(&record.path)).unwrap(),
+                )
+            })
+            .collect();
+
+        fs::write(directory.path().join("root/bytes"), vec![0x66; 256 * 1024]).unwrap();
+        fs::write(directory.path().join("data/bytes"), vec![0x77; 512 * 1024]).unwrap();
+        let source = directory.path().join("storage-io-fault.c");
+        let preload = directory.path().join("storage-io-fault.so");
+        fs::write(
+            &source,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/testdata/storage-io-fault.c"
+            )),
+        )
+        .unwrap();
+        let compiler = Command::new("cc")
+            .args([
+                "-shared", "-fPIC", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            ])
+            .arg(&source)
+            .arg("-o")
+            .arg(&preload)
+            .output()
+            .expect("compile storage I/O fault fixture (requires cc)");
+        assert!(
+            compiler.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiler.stderr)
+        );
+
+        for mode in ["write", "fsync", "deadline"] {
+            let candidate = directory.path().join(mode);
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--ignored", "--nocapture"])
+                .env(CHILD, directory.path())
+                .env("LD_PRELOAD", &preload)
+                .env("KATA_STORAGE_IO_FAULT_MODE", mode)
+                .env(
+                    "KATA_STORAGE_IO_FAULT_FILE",
+                    candidate.join("rootfs/root.tar"),
+                )
+                .env(
+                    "KATA_STORAGE_IO_FAULT_MARKER",
+                    candidate.join("fault.marker"),
+                )
+                .output()
+                .expect("run storage capture fault child");
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{} fault child failed:\n{}\n{}",
+                mode,
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr),
+            );
+            for (file, inode, bytes) in &preserved {
+                assert_eq!(fs::metadata(file).unwrap().ino(), *inode);
+                assert_eq!(&fs::read(file).unwrap(), bytes);
+            }
+            // Restore the earlier completed rootfs and volume after each fault,
+            // rather than accepting that its directory merely still exists.
+            for (resource, archive_path, expected) in [
+                ("root", "rootfs/root.tar", vec![0x35; 256 * 1024]),
+                ("data", "fs/data.tar", vec![0x46; 512 * 1024]),
+            ] {
+                let restored = candidate.join(format!("previous-{resource}"));
+                fs::create_dir(&restored).unwrap();
+                archive::extract(
+                    &mut File::open(previous.join(archive_path)).unwrap(),
+                    &SnapshotSource::open(&restored, false).unwrap(),
+                    resource == "root",
+                    Instant::now() + Duration::from_secs(10),
+                )
+                .unwrap();
+                assert_eq!(fs::read(restored.join("bytes")).unwrap(), expected);
+            }
+        }
+    }
 }
