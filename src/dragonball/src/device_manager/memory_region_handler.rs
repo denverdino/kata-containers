@@ -154,17 +154,30 @@ mod tests {
 #[cfg(all(test, feature = "virtio-balloon"))]
 mod pmem_tests {
     use super::*;
+    use crate::address_space_manager::AddressSpaceMgrBuilder;
+    use crate::resource_manager::ResourceManager;
+    use crate::vm::NumaRegionInfo;
     use vm_memory::bitmap::AtomicBitmap;
-    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap, MmapRegion};
+    use vm_memory::{Bytes, GuestAddress, MmapRegion};
 
     #[test]
     fn readonly_device_memory_is_not_dma_ram() {
-        let memory =
-            GuestMemoryMmap::<AtomicBitmap>::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
-        let vm_as = GuestAddressSpaceImpl::from(Arc::new(memory));
+        let memory = AddressSpaceMgrBuilder::new("shmem", "")
+            .unwrap()
+            .build(
+                &ResourceManager::new(None),
+                &[NumaRegionInfo {
+                    size: 1,
+                    host_numa_node_id: None,
+                    guest_numa_node_id: Some(0),
+                    vcpu_ids: vec![0],
+                }],
+            )
+            .unwrap();
+        let vm_as = memory.get_vm_as().unwrap().clone();
         let mut handler = DeviceVirtioRegionHandler {
             vm_as: vm_as.clone(),
-            address_space: super::super::tests::create_address_space(),
+            address_space: memory.address_space().unwrap().clone(),
         };
         let region = Arc::new(
             GuestRegionMmap::new(
@@ -182,10 +195,7 @@ mod pmem_tests {
         handler.insert_region(region.clone()).unwrap();
         assert!(handler.address_space.is_dax_region(region.start_addr()));
         assert!(vm_as.memory().write_obj(1u32, region.start_addr()).is_err());
-        let reclaimer = crate::address_space_manager::PrivateMemoryReclaimer::new(
-            vm_as.clone(),
-            handler.address_space.clone(),
-        );
+        let reclaimer = memory.memory_reclaimer().unwrap();
         assert!(reclaimer
             .reclaim_private_range(region.start_addr().0, 4096)
             .is_err());

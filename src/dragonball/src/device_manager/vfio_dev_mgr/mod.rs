@@ -713,8 +713,17 @@ mod no_upcall_tests {
     fn test_vfio_hotplug_rejected_before_config_mutation() {
         skip_if_kvm_unaccessable!();
         let mgr = DeviceManager::new_test_mgr();
-        let mut ctx =
-            DeviceOpContext::new(None, &mgr, None, None, false, None, mgr.shared_info.clone());
+        let mut ctx = DeviceOpContext::new(
+            None,
+            &mgr,
+            None,
+            None,
+            false,
+            None,
+            mgr.shared_info.clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
+        );
         let mut vfio = mgr.vfio_manager.lock().unwrap();
         let mut config = HostDeviceConfig {
             hostdev_id: "boot-device".to_owned(),
@@ -832,6 +841,8 @@ mod tests {
             None,
             vm.address_space.get_base_to_slot_map(),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
         );
         // Invalid resources.
         assert!(matches!(

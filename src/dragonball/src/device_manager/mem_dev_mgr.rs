@@ -673,6 +673,8 @@ mod tests {
             true,
             Some(VmConfigInfo::default()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
         );
 
         let dummy_mem_device = MemDeviceConfigInfo::default();
@@ -714,6 +716,8 @@ mod tests {
             false,
             Some(VmConfigInfo::default()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
         );
         vm.device_manager_mut()
             .mem_manager
@@ -734,6 +738,8 @@ mod tests {
             true,
             Some(VmConfigInfo::default()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
         );
         let mem_id = String::from("mem0");
         let guest_addr = GuestAddress(0x1_0000_0000);

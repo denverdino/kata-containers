@@ -660,6 +660,8 @@ mod tests {
             false,
             None,
             manager.shared_info.clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
         );
         let device =
             DeviceManager::create_mmio_virtio_device(Box::new(net), &mut context, false, false)

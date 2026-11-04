@@ -248,10 +248,7 @@ fn backend_seeded_cow_reclaim_and_failed_export_cycles() {
             assert_ne!(counter, previous);
             assert!(real.run_count() > 0);
             expected[0x2000..0x2002].copy_from_slice(&counter.to_le_bytes());
-            let reclaimer = crate::address_space_manager::PrivateMemoryReclaimer::new(
-                target.vm_as().cloned().unwrap(),
-                target.vm_address_space().cloned().unwrap(),
-            );
+            let reclaimer = target.memory_reclaimer().unwrap();
             for operation in 0..8 {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;

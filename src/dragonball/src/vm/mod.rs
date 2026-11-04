@@ -374,6 +374,13 @@ impl Vm {
         self.address_space.get_vm_as()
     }
 
+    #[cfg(feature = "virtio-balloon")]
+    pub(crate) fn memory_reclaimer(
+        &self,
+    ) -> Option<Arc<crate::address_space_manager::PrivateMemoryReclaimer>> {
+        self.address_space.memory_reclaimer()
+    }
+
     /// Get a immutable reference to the virtual machine configuration information.
     pub fn vm_config(&self) -> &VmConfigInfo {
         &self.vm_config
@@ -598,6 +605,8 @@ impl Vm {
             dmesg_fifo,
             self.address_space.address_space(),
             &self.vm_config,
+            #[cfg(feature = "virtio-balloon")]
+            self.address_space.memory_reclaimer(),
         )?;
 
         info!(self.logger, "VM: start devices");
@@ -633,6 +642,8 @@ impl Vm {
             dmesg_fifo,
             self.address_space.address_space(),
             &self.vm_config,
+            #[cfg(feature = "virtio-balloon")]
+            self.address_space.memory_reclaimer(),
         )?;
 
         info!(self.logger, "VM: start devices");

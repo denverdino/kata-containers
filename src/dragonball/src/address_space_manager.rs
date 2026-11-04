@@ -79,6 +79,7 @@ pub struct PrivateMemoryReclaimer {
     memory: GuestMemoryImpl,
     ram_ranges: Vec<(u64, u64)>,
     anonymous_ranges: Mutex<Vec<(u64, u64)>>,
+    reported_zero: Mutex<crate::memory_tracking::MemoryTracker>,
 }
 
 #[cfg(feature = "virtio-balloon")]
@@ -91,15 +92,19 @@ impl dbs_virtio_devices::balloon::BalloonReclaimer for PrivateMemoryReclaimer {
 #[cfg(feature = "virtio-balloon")]
 impl PrivateMemoryReclaimer {
     /// Retain the real mapping owners for every device reclamation callback.
-    pub fn new(memory: GuestAddressSpaceImpl, address_space: AddressSpace) -> Self {
+    fn new(memory: GuestAddressSpaceImpl, address_space: AddressSpace) -> Self {
         let memory = (*memory.memory()).clone();
-        let ram_ranges = memory
+        let ram_ranges: Vec<_> = memory
             .iter()
             .filter(|region| !address_space.is_dax_region(region.start_addr()))
             .map(|region| (region.start_addr().0, region.len()))
             .collect();
         Self {
             memory,
+            reported_zero: Mutex::new(crate::memory_tracking::MemoryTracker::new(
+                ram_ranges.iter().map(|(_, length)| length).sum(),
+                true,
+            )),
             ram_ranges,
             anonymous_ranges: Mutex::new(Vec::new()),
         }
@@ -108,7 +113,6 @@ impl PrivateMemoryReclaimer {
     /// Replace guest-returned full pages without touching the shared ancestor.
     pub fn reclaim_private_range(&self, guest_addr: u64, length: u64) -> std::io::Result<()> {
         use std::convert::TryFrom;
-        use vm_memory::bitmap::Bitmap;
         let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
         let end = guest_addr.checked_add(length).ok_or_else(invalid)?;
         let length_usize = usize::try_from(length).map_err(|_| invalid())?;
@@ -160,6 +164,10 @@ impl PrivateMemoryReclaimer {
             .anonymous_ranges
             .lock()
             .map_err(|_| std::io::Error::other("RAM owner poisoned"))?;
+        let mut reported = self
+            .reported_zero
+            .lock()
+            .map_err(|_| std::io::Error::other("reported RAM owner poisoned"))?;
         for (region, start, stop, offset, host) in segments {
             if region.flags() & libc::MAP_SHARED != 0 {
                 let backing = region.file_offset().ok_or_else(invalid)?;
@@ -179,9 +187,7 @@ impl PrivateMemoryReclaimer {
                 {
                     return Err(std::io::Error::last_os_error());
                 }
-                region
-                    .bitmap()
-                    .mark_dirty(offset as usize, (stop - start) as usize);
+                self.record_reported_zero(&mut reported, start, stop);
                 continue;
             }
 
@@ -202,9 +208,7 @@ impl PrivateMemoryReclaimer {
             if mapping == libc::MAP_FAILED {
                 return Err(std::io::Error::last_os_error());
             }
-            region
-                .bitmap()
-                .mark_dirty(offset as usize, (stop - start) as usize);
+            self.record_reported_zero(&mut reported, start, stop);
             // Record successful segments even if a later mmap fails. These ranges
             // describe anonymous backing, not content: later writes need not be zero.
             let (mut left, mut right) = (start, stop);
@@ -221,6 +225,23 @@ impl PrivateMemoryReclaimer {
             ranges.sort_unstable();
         }
         Ok(())
+    }
+
+    fn record_reported_zero(
+        &self,
+        reported: &mut crate::memory_tracking::MemoryTracker,
+        start: u64,
+        end: u64,
+    ) {
+        let mut image_offset = 0;
+        for &(guest_base, length) in &self.ram_ranges {
+            let left = start.max(guest_base);
+            let right = end.min(guest_base + length);
+            for guest in (left..right).step_by(4096) {
+                reported.mark_page(image_offset + guest - guest_base);
+            }
+            image_offset += length;
+        }
     }
 }
 
@@ -591,6 +612,10 @@ impl<'a> AddressSpaceMgrBuilder<'a> {
 /// Struct to manage virtual machine's physical address space.
 pub struct AddressSpaceMgr {
     memory_tracker: crate::memory_tracking::MemoryTracker,
+    #[cfg(feature = "virtio-balloon")]
+    kvm_dirty: crate::memory_tracking::MemoryTracker,
+    #[cfg(feature = "virtio-balloon")]
+    memory_reclaimer: Option<Arc<PrivateMemoryReclaimer>>,
     dirty_logging: bool,
     memory_file_offsets_valid: bool,
     address_space: Option<AddressSpace>,
@@ -787,6 +812,14 @@ impl AddressSpaceMgr {
             .sum();
         self.memory_tracker =
             crate::memory_tracking::MemoryTracker::new(total, param.snapshot.is_some());
+        #[cfg(feature = "virtio-balloon")]
+        {
+            self.kvm_dirty = crate::memory_tracking::MemoryTracker::new(total, true);
+            self.memory_reclaimer = Some(Arc::new(PrivateMemoryReclaimer::new(
+                self.vm_as.clone().unwrap(),
+                self.address_space.clone().unwrap(),
+            )));
+        }
         self.dirty_logging = param.dirty_page_logging;
 
         Ok(())
@@ -1131,6 +1164,11 @@ impl AddressSpaceMgr {
         self.base_to_slot.clone()
     }
 
+    #[cfg(feature = "virtio-balloon")]
+    pub(crate) fn memory_reclaimer(&self) -> Option<Arc<PrivateMemoryReclaimer>> {
+        self.memory_reclaimer.clone()
+    }
+
     /// Describe actual RAM mappings with packed offsets, excluding GPA holes.
     #[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]
     pub fn capture_layout(&self) -> Result<crate::snapshot::capture::MemoryLayout> {
@@ -1205,6 +1243,9 @@ impl AddressSpaceMgr {
             // even if a later slot, page read or output operation fails.
             self.memory_tracker
                 .merge(region.file_offset, region.size, &bitmap);
+            #[cfg(feature = "virtio-balloon")]
+            self.kvm_dirty
+                .merge(region.file_offset, region.size, &bitmap);
             check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
         }
         let memory = self
@@ -1218,6 +1259,13 @@ impl AddressSpaceMgr {
             zero_ranges: Vec::new(),
         };
         let mut page = [0u8; 4096];
+        #[cfg(feature = "virtio-balloon")]
+        let mut reported = self
+            .memory_reclaimer
+            .as_ref()
+            .map(|owner| owner.reported_zero.lock())
+            .transpose()
+            .map_err(|_| AddressManagerError::InvalidOperation)?;
         for region in &layout.regions {
             map.regions.push(FrozenMemoryRegion {
                 guest_base: region.guest_addr,
@@ -1234,7 +1282,19 @@ impl AddressSpaceMgr {
                     check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
                 }
                 let image_offset = region.file_offset + offset;
-                if software.dirty_at(offset as usize) {
+                let software_dirty = software.dirty_at(offset as usize);
+                #[cfg(feature = "virtio-balloon")]
+                if let Some(reported) = &mut reported {
+                    // Reclamation changes RAM even without a Guest/device write.
+                    // Save that change before revoking any stale content proof.
+                    if reported.dirty(image_offset) {
+                        self.memory_tracker.mark_page(image_offset);
+                    }
+                    if software_dirty || self.kvm_dirty.dirty(image_offset) {
+                        reported.clear_page(image_offset);
+                    }
+                }
+                if software_dirty {
                     self.memory_tracker.mark_page(image_offset);
                 }
                 if self.memory_tracker.dirty(image_offset) {
@@ -1500,6 +1560,18 @@ impl AddressSpaceMgr {
         let mut buffer = vec![0u8; 1024 * 1024];
         let mut writeback_from = 0u64;
         let mut writeback_supported = true;
+        let mut copied_bytes = 0u64;
+        #[cfg(feature = "virtio-balloon")]
+        let mut proven_zero_bytes = 0u64;
+        #[cfg(not(feature = "virtio-balloon"))]
+        let proven_zero_bytes = 0u64;
+        #[cfg(feature = "virtio-balloon")]
+        let reported = self
+            .memory_reclaimer
+            .as_ref()
+            .map(|owner| owner.reported_zero.lock())
+            .transpose()
+            .map_err(|_| AddressManagerError::InvalidOperation)?;
         check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
         file.set_len(0).map_err(AddressManagerError::SnapshotFile)?;
         for region in &map.regions {
@@ -1514,7 +1586,25 @@ impl AddressSpaceMgr {
                     .min(region.image_offset + region.length);
                 while offset < end {
                     check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
-                    let length = (end - offset).min(buffer.len() as u64) as usize;
+                    let limit = (end - offset).min(buffer.len() as u64) as usize;
+                    #[cfg(feature = "virtio-balloon")]
+                    let length = if let Some(reported) = &reported {
+                        if reported.dirty(offset) {
+                            crate::memory_tracking::push_page(&mut delta.zero_ranges, offset);
+                            proven_zero_bytes += 4096;
+                            offset += 4096;
+                            continue;
+                        }
+                        let mut length = 4096;
+                        while length < limit && !reported.dirty(offset + length as u64) {
+                            length += 4096;
+                        }
+                        length
+                    } else {
+                        limit
+                    };
+                    #[cfg(not(feature = "virtio-balloon"))]
+                    let length = limit;
                     let bytes = &mut buffer[..length];
                     memory
                         .read_slice(
@@ -1524,6 +1614,7 @@ impl AddressSpaceMgr {
                         .map_err(|error| {
                             AddressManagerError::AccessGuestMemory(region.guest_base, error)
                         })?;
+                    copied_bytes += length as u64;
                     let mut run = None;
                     for (index, page) in bytes.chunks_exact(4096).enumerate() {
                         if page.iter().any(|byte| *byte != 0) {
@@ -1583,12 +1674,14 @@ impl AddressSpaceMgr {
         }
         check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
         info!(
-            "Held RAM delta: generation={} data_bytes={} data_ranges={} zero_ranges={} total_us={}",
+            "Held RAM delta: generation={} data_bytes={} data_ranges={} zero_ranges={} total_us={} copied_bytes={} proven_zero_bytes={}",
             generation,
             delta.data_bytes,
             delta.data_ranges.len(),
             delta.zero_ranges.len(),
-            started.elapsed().as_micros()
+            started.elapsed().as_micros(),
+            copied_bytes,
+            proven_zero_bytes
         );
         Ok((GuestMemoryState { regions }, delta))
     }
@@ -1807,6 +1900,10 @@ impl Default for AddressSpaceMgr {
     fn default() -> Self {
         AddressSpaceMgr {
             memory_tracker: Default::default(),
+            #[cfg(feature = "virtio-balloon")]
+            kvm_dirty: Default::default(),
+            #[cfg(feature = "virtio-balloon")]
+            memory_reclaimer: None,
             dirty_logging: false,
             memory_file_offsets_valid: true,
             address_space: None,
@@ -1928,10 +2025,7 @@ mod tests {
         for region in memory.iter() {
             region.deref().bitmap().reset();
         }
-        let owner = PrivateMemoryReclaimer::new(
-            first.vm_as.clone().unwrap(),
-            first.address_space.clone().unwrap(),
-        );
+        let owner = first.memory_reclaimer().unwrap();
         // mincore proves private resident pages are actually released, before any read faults.
         let resident = || {
             let mut pages = vec![0u8; 256];
@@ -1954,8 +2048,10 @@ mod tests {
             *owner.anonymous_ranges.lock().unwrap(),
             vec![(GUEST_MEM_START, GUEST_MEM_START + (1 << 20))]
         );
-        assert!(memory.iter().next().unwrap().bitmap().dirty_at(0));
+        assert!(owner.reported_zero.lock().unwrap().dirty(0));
+        assert!(!memory.iter().next().unwrap().bitmap().dirty_at(0));
         memory.write_obj(0x93u8, address).unwrap();
+        assert!(memory.iter().next().unwrap().bitmap().dirty_at(0));
         assert_eq!(memory.read_obj::<u8>(address).unwrap(), 0x93);
         for other in [sibling, create()] {
             other
@@ -2818,5 +2914,260 @@ mod tests {
         let mmap_reg = MmapRegion::new(8).unwrap();
 
         assert!(as_mgr.configure_numa(&mmap_reg, u32::MAX).is_err());
+    }
+
+    #[test]
+    #[ignore = "256 MiB reporting-balloon export diagnostic; requires KVM"]
+    #[cfg(all(
+        target_arch = "x86_64",
+        feature = "virtio-balloon",
+        feature = "virtio-blk",
+        feature = "virtio-net"
+    ))]
+    fn m2_balloon_delta_export_faults_and_cpu_rewrite() {
+        use std::os::unix::fs::FileExt;
+        use std::time::{Duration, Instant};
+
+        const MEMORY_BYTES: u64 = 512 << 20;
+        const RETURNED_START: u64 = 2 << 20;
+        const RETURNED_BYTES: u64 = 256 << 20;
+        const REWRITES: [(u64, u8); 2] = [(4 << 20, 0x93), (250 << 20, 0xa4)];
+
+        fn usage() -> libc::rusage {
+            let mut usage = std::mem::MaybeUninit::uninit();
+            assert_eq!(
+                unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) },
+                0
+            );
+            unsafe { usage.assume_init() }
+        }
+
+        let backing = TempFile::new().unwrap();
+        backing.as_file().set_len(MEMORY_BYTES).unwrap();
+        for (offset, entry) in [(0x9000, 0xa003u64), (0xa000, 0xb003)] {
+            backing
+                .as_file()
+                .write_all_at(&entry.to_le_bytes(), offset)
+                .unwrap();
+        }
+        for page in 0..MEMORY_BYTES / (2 << 20) {
+            backing
+                .as_file()
+                .write_all_at(
+                    &((page * (2 << 20)) | 0x83).to_le_bytes(),
+                    0xb000 + page * 8,
+                )
+                .unwrap();
+        }
+        let mut code = Vec::new();
+        for (address, byte) in REWRITES {
+            code.extend_from_slice(&[0x48, 0xb8]);
+            code.extend_from_slice(&address.to_le_bytes());
+            code.extend_from_slice(&[0xc6, 0x00, byte]);
+        }
+        code.push(0xf4);
+        backing.as_file().write_all_at(&code, 0x1000).unwrap();
+        // Loaded, nonzero ancestor pages do not dirty this activation's
+        // software bitmap. Returning them must still replace their contents.
+        let old_bytes = vec![0x55; 1 << 20];
+        for offset in (0..RETURNED_BYTES).step_by(old_bytes.len()) {
+            backing
+                .as_file()
+                .write_all_at(&old_bytes, RETURNED_START + offset)
+                .unwrap();
+        }
+        let base = File::open(backing.as_path()).unwrap();
+        let state = GuestMemoryState {
+            regions: vec![GuestMemoryRegionState {
+                guest_addr: 0,
+                size: MEMORY_BYTES,
+                file_offset: 0,
+            }],
+        };
+        let infos = [NumaRegionInfo {
+            size: MEMORY_BYTES >> 20,
+            host_numa_node_id: None,
+            guest_numa_node_id: Some(0),
+            vcpu_ids: vec![0],
+        }];
+
+        for reclaimed in [false, true] {
+            let kvm = kvm_ioctls::Kvm::new().unwrap();
+            let vm = Arc::new(kvm.create_vm().unwrap());
+            let mut builder = AddressSpaceMgrBuilder::new("shmem", "").unwrap();
+            builder.set_kvm_vm_fd(vm.clone());
+            builder.toggle_dirty_page_logging(true);
+            let mut memory = builder
+                .build_from_snapshot(&ResourceManager::new(None), &infos, &state, &base)
+                .unwrap();
+            let ram = memory.vm_memory().unwrap();
+            let mut bytes = vec![0; 1 << 20];
+            for offset in (0..RETURNED_BYTES).step_by(bytes.len()) {
+                if reclaimed {
+                    ram.read_slice(&mut bytes, GuestAddress(RETURNED_START + offset))
+                        .unwrap();
+                    assert!(bytes == old_bytes);
+                } else {
+                    ram.write_slice(&bytes, GuestAddress(RETURNED_START + offset))
+                        .unwrap();
+                }
+            }
+            if reclaimed {
+                memory
+                    .memory_reclaimer()
+                    .unwrap()
+                    .reclaim_private_range(RETURNED_START, RETURNED_BYTES)
+                    .unwrap();
+            }
+            let host = ram.get_host_address(GuestAddress(RETURNED_START)).unwrap();
+            let mut residency = vec![0u8; (RETURNED_BYTES / 4096) as usize];
+            assert_eq!(
+                unsafe {
+                    libc::mincore(host.cast(), RETURNED_BYTES as usize, residency.as_mut_ptr())
+                },
+                0
+            );
+            let resident_before = residency.iter().filter(|page| **page & 1 != 0).count();
+            assert_eq!(resident_before, if reclaimed { 0 } else { residency.len() });
+
+            // These writes must be discovered through KVM even though the pages
+            // were previously reported free. A cached ZERO label cannot win.
+            let mut cpu = vm.create_vcpu(0).unwrap();
+            cpu.set_cpuid2(
+                &kvm.get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+                    .unwrap(),
+            )
+            .unwrap();
+            let mut registers = cpu.get_sregs().unwrap();
+            registers.cr3 = 0x9000;
+            registers.cr4 = 0x20;
+            registers.cr0 |= 0x80000001;
+            registers.efer = 0x500;
+            registers.cs = kvm_bindings::kvm_segment {
+                base: 0,
+                limit: u32::MAX,
+                selector: 8,
+                type_: 11,
+                present: 1,
+                s: 1,
+                l: 1,
+                g: 1,
+                ..Default::default()
+            };
+            registers.ds = kvm_bindings::kvm_segment {
+                base: 0,
+                limit: u32::MAX,
+                selector: 16,
+                type_: 3,
+                present: 1,
+                s: 1,
+                db: 1,
+                g: 1,
+                ..Default::default()
+            };
+            registers.es = registers.ds;
+            registers.ss = registers.ds;
+            cpu.set_sregs(&registers).unwrap();
+            cpu.set_regs(&kvm_bindings::kvm_regs {
+                rip: 0x1000,
+                rflags: 2,
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(matches!(cpu.run().unwrap(), kvm_ioctls::VcpuExit::Hlt));
+
+            assert_eq!(
+                unsafe {
+                    libc::mincore(host.cast(), RETURNED_BYTES as usize, residency.as_mut_ptr())
+                },
+                0
+            );
+            let resident_before_export = residency.iter().filter(|page| **page & 1 != 0).count();
+
+            let data = TempFile::new().unwrap().into_file();
+            let before = usage();
+            let started = Instant::now();
+            let (saved, delta) = memory
+                .save_held_memory_delta(&vm, 1, &data, started + Duration::from_secs(30))
+                .unwrap();
+            let elapsed = started.elapsed();
+            let after = usage();
+            assert_eq!(
+                unsafe {
+                    libc::mincore(host.cast(), RETURNED_BYTES as usize, residency.as_mut_ptr())
+                },
+                0
+            );
+            let resident_after_export = residency.iter().filter(|page| **page & 1 != 0).count();
+            if reclaimed {
+                assert_eq!(
+                    resident_after_export, resident_before_export,
+                    "delta export must preserve nonresident reported ZERO pages"
+                );
+            }
+            delta
+                .validate(MEMORY_BYTES, data.metadata().unwrap().len())
+                .unwrap();
+            assert_eq!(
+                delta
+                    .zero_ranges
+                    .iter()
+                    .map(|range| range.length)
+                    .sum::<u64>(),
+                RETURNED_BYTES - 2 * 4096
+            );
+            eprintln!(
+                    "balloon delta export diagnostic: reclaimed={} returned_bytes={} resident_before={} resident_before_export={} resident_after_export={} minor_faults={} major_faults={} total_us={} data_bytes={} zero_bytes={}",
+                    reclaimed, RETURNED_BYTES, resident_before, resident_before_export, resident_after_export, after.ru_minflt - before.ru_minflt,
+                    after.ru_majflt - before.ru_majflt, elapsed.as_micros(), delta.data_bytes,
+                    delta.zero_ranges.iter().map(|range| range.length).sum::<u64>()
+                );
+
+            let restored_file = TempFile::new().unwrap();
+            std::fs::copy(backing.as_path(), restored_file.as_path()).unwrap();
+            delta
+                .apply(
+                    &data,
+                    restored_file.as_file(),
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .unwrap();
+            let restored = AddressSpaceMgrBuilder::new("shmem", "")
+                .unwrap()
+                .build_from_snapshot(
+                    &ResourceManager::new(None),
+                    &infos,
+                    &saved,
+                    restored_file.as_file(),
+                )
+                .unwrap();
+            let restored_ram = restored.vm_memory().unwrap();
+            let mut actual = vec![0u8; 1 << 20];
+            for offset in (0..RETURNED_BYTES).step_by(actual.len()) {
+                let address = RETURNED_START + offset;
+                let mut expected = vec![0u8; actual.len()];
+                for (rewritten, byte) in REWRITES {
+                    if (address..address + actual.len() as u64).contains(&rewritten) {
+                        expected[(rewritten - address) as usize] = byte;
+                    }
+                }
+                restored_ram
+                    .read_slice(&mut actual, GuestAddress(address))
+                    .unwrap();
+                assert!(
+                    actual == expected,
+                    "reclaimed={}, image_offset={}",
+                    reclaimed,
+                    address
+                );
+            }
+            let mut lower = [0u8; 4096];
+            base.read_exact_at(&mut lower, RETURNED_START).unwrap();
+            assert_eq!(lower, [0x55; 4096]);
+            for (address, _) in REWRITES {
+                base.read_exact_at(&mut lower, address).unwrap();
+                assert_eq!(lower, [0x55; 4096]);
+            }
+        }
     }
 }

@@ -290,6 +290,8 @@ mod tests {
             false,
             Some(vm.vm_config().clone()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
         );
 
         let dummy_rng_device = RngDeviceConfigInfo {
@@ -312,6 +314,8 @@ mod tests {
             true,
             Some(vm.vm_config().clone()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
         );
         let dummy_rng_device = RngDeviceConfigInfo {
             src: "/dev/random".to_string(),
@@ -340,6 +344,8 @@ mod tests {
             false,
             Some(vm.vm_config().clone()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
         );
 
         let dummy_rng_device = RngDeviceConfigInfo {
@@ -362,6 +368,8 @@ mod tests {
             false,
             Some(vm.vm_config().clone()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
         );
         assert!(vm
             .device_manager_mut()

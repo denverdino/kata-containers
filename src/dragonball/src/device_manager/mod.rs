@@ -344,6 +344,8 @@ pub struct DeviceOpContext {
     vm_fd: Arc<VmFd>,
     vm_as: Option<GuestAddressSpaceImpl>,
     address_space: Option<AddressSpace>,
+    #[cfg(feature = "virtio-balloon")]
+    memory_reclaimer: Option<Arc<crate::address_space_manager::PrivateMemoryReclaimer>>,
     logger: slog::Logger,
     is_hotplug: bool,
     #[cfg(all(feature = "hotplug", feature = "host-device"))]
@@ -362,6 +364,7 @@ pub struct DeviceOpContext {
 }
 
 impl DeviceOpContext {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         epoll_mgr: Option<EpollManager>,
         device_mgr: &DeviceManager,
@@ -370,6 +373,9 @@ impl DeviceOpContext {
         is_hotplug: bool,
         vm_config: Option<VmConfigInfo>,
         shared_info: Arc<RwLock<InstanceInfo>>,
+        #[cfg(feature = "virtio-balloon")] memory_reclaimer: Option<
+            Arc<crate::address_space_manager::PrivateMemoryReclaimer>,
+        >,
     ) -> Self {
         let irq_manager = device_mgr.irq_manager.clone();
         let res_manager = device_mgr.res_manager.clone();
@@ -395,6 +401,8 @@ impl DeviceOpContext {
             vm_fd,
             vm_as,
             address_space,
+            #[cfg(feature = "virtio-balloon")]
+            memory_reclaimer,
             logger,
             is_hotplug,
             #[cfg(all(feature = "hotplug", feature = "host-device"))]
@@ -421,6 +429,8 @@ impl DeviceOpContext {
             false,
             Some(vm.vm_config().clone()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            vm.memory_reclaimer(),
         )
     }
 
@@ -564,6 +574,8 @@ impl DeviceOpContext {
             true,
             Some(vm.vm_config().clone()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            vm.memory_reclaimer(),
         );
         ctx.upcall_client = vm.upcall_client().clone();
         ctx
@@ -945,6 +957,9 @@ impl DeviceManager {
         dmesg_fifo: Option<Box<dyn io::Write + Send>>,
         address_space: Option<&AddressSpace>,
         vm_config: &VmConfigInfo,
+        #[cfg(feature = "virtio-balloon")] memory_reclaimer: Option<
+            Arc<crate::address_space_manager::PrivateMemoryReclaimer>,
+        >,
     ) -> std::result::Result<(), StartMicroVmError> {
         self.create_devices_with_boot_args(
             vm_as,
@@ -953,6 +968,8 @@ impl DeviceManager {
             dmesg_fifo,
             address_space,
             vm_config,
+            #[cfg(feature = "virtio-balloon")]
+            memory_reclaimer,
             DeviceCreationMode::ColdBoot,
         )
     }
@@ -964,6 +981,9 @@ impl DeviceManager {
         dmesg_fifo: Option<Box<dyn io::Write + Send>>,
         address_space: Option<&AddressSpace>,
         vm_config: &VmConfigInfo,
+        #[cfg(feature = "virtio-balloon")] memory_reclaimer: Option<
+            Arc<crate::address_space_manager::PrivateMemoryReclaimer>,
+        >,
     ) -> std::result::Result<(), StartMicroVmError> {
         self.create_devices_with_boot_args(
             vm_as,
@@ -972,6 +992,8 @@ impl DeviceManager {
             dmesg_fifo,
             address_space,
             vm_config,
+            #[cfg(feature = "virtio-balloon")]
+            memory_reclaimer,
             DeviceCreationMode::SnapshotRestore,
         )
     }
@@ -985,6 +1007,9 @@ impl DeviceManager {
         dmesg_fifo: Option<Box<dyn io::Write + Send>>,
         address_space: Option<&AddressSpace>,
         vm_config: &VmConfigInfo,
+        #[cfg(feature = "virtio-balloon")] memory_reclaimer: Option<
+            Arc<crate::address_space_manager::PrivateMemoryReclaimer>,
+        >,
         #[allow(unused_variables)] creation_mode: DeviceCreationMode,
     ) -> std::result::Result<(), StartMicroVmError> {
         let mut ctx = DeviceOpContext::new(
@@ -995,6 +1020,8 @@ impl DeviceManager {
             false,
             Some(vm_config.clone()),
             self.shared_info.clone(),
+            #[cfg(feature = "virtio-balloon")]
+            memory_reclaimer,
         );
 
         let com1_sock_path = vm_config.serial_path.clone();
@@ -1127,6 +1154,8 @@ impl DeviceManager {
             true,
             None,
             self.shared_info.clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
         );
 
         #[cfg(feature = "virtio-blk")]
@@ -1897,6 +1926,8 @@ mod tests {
         );
 
         let address_space = vm.vm_address_space().cloned();
+        #[cfg(feature = "virtio-balloon")]
+        let memory_reclaimer = vm.memory_reclaimer();
         let mgr = vm.device_manager_mut();
         let guard = mgr.io_manager.load();
         let mut lcr = [0u8];
@@ -1912,6 +1943,8 @@ mod tests {
             None,
             address_space.as_ref(),
             &vm_config,
+            #[cfg(feature = "virtio-balloon")]
+            memory_reclaimer,
         )
         .unwrap();
         let guard = mgr.io_manager.load();
@@ -1937,6 +1970,8 @@ mod tests {
             true,
             Some(vm.vm_config().clone()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
         );
         let guest_addr = GuestAddress(*dbs_boot::layout::GUEST_MEM_END);
 

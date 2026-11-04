@@ -1618,6 +1618,8 @@ mod tests {
             false,
             Some(vm.vm_config().clone()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
         );
 
         let dummy_file = TempFile::new().unwrap();
@@ -1657,6 +1659,8 @@ mod tests {
             false,
             Some(vm.vm_config().clone()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
         );
 
         vm.device_manager_mut()

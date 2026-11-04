@@ -4,7 +4,6 @@
 use dbs_virtio_devices as virtio;
 use serde_derive::{Deserialize, Serialize};
 use slog::{error, info};
-use std::sync::Arc;
 use virtio::balloon::{Balloon, BalloonConfig};
 use virtio::Error as VirtioError;
 
@@ -255,11 +254,10 @@ impl BalloonDeviceMgr {
                 device
                     .set_capture_memory(
                         format!("balloon:{}", info.config.balloon_id),
-                        Arc::new(crate::address_space_manager::PrivateMemoryReclaimer::new(
-                            ctx.get_vm_as().map_err(BalloonDeviceError::DeviceManager)?,
-                            ctx.get_address_space()
-                                .map_err(BalloonDeviceError::DeviceManager)?,
-                        )),
+                        ctx.memory_reclaimer
+                            .clone()
+                            .ok_or(DeviceMgrError::InvalidOperation)
+                            .map_err(BalloonDeviceError::DeviceManager)?,
                     )
                     .map_err(BalloonDeviceError::CreateBalloonDevice)?;
             }
@@ -446,6 +444,8 @@ mod tests {
             false,
             Some(vm.vm_config().clone()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            vm.memory_reclaimer(),
         );
 
         let dummy_balloon_device = BalloonDeviceConfigInfo::default();
@@ -469,6 +469,8 @@ mod tests {
             false,
             Some(vm.vm_config().clone()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            vm.memory_reclaimer(),
         );
 
         let dummy_balloon_device = BalloonDeviceConfigInfo::default();
@@ -487,6 +489,8 @@ mod tests {
             false,
             Some(vm.vm_config().clone()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            vm.memory_reclaimer(),
         );
         assert!(vm
             .device_manager_mut()
@@ -509,6 +513,8 @@ mod tests {
             false,
             Some(vm.vm_config().clone()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            vm.memory_reclaimer(),
         );
 
         let dummy_balloon_device = BalloonDeviceConfigInfo::default();
@@ -526,6 +532,8 @@ mod tests {
             false,
             Some(vm.vm_config().clone()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            vm.memory_reclaimer(),
         );
 
         assert!(vm

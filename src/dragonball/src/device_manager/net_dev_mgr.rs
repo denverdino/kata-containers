@@ -863,6 +863,8 @@ mod tests {
             false,
             Some(VmConfigInfo::default()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
         )
     }
 
@@ -976,6 +978,8 @@ mod tests {
                 true,
                 Some(vm.vm_config().clone()),
                 vm.shared_info().clone(),
+                #[cfg(feature = "virtio-balloon")]
+                None,
             );
             let vsock = VsockInnerBackend::new().unwrap();
             ctx.upcall_client = Some(Arc::new(
@@ -1231,6 +1235,8 @@ mod tests {
             false,
             Some(VmConfigInfo::default()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
         );
 
         let netif_1 = net_config(
@@ -1254,6 +1260,8 @@ mod tests {
             false,
             Some(VmConfigInfo::default()),
             vm.shared_info().clone(),
+            #[cfg(feature = "virtio-balloon")]
+            None,
         );
 
         assert!(vm

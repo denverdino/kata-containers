@@ -1251,6 +1251,8 @@ pub(super) mod tests {
             false,
             Some(source.vm_config.clone()),
             source.shared_info.clone(),
+            #[cfg(feature = "virtio-balloon")]
+            source.memory_reclaimer(),
         );
         source
             .device_manager
@@ -1375,6 +1377,8 @@ pub(super) mod tests {
             false,
             Some(source.vm_config.clone()),
             source.shared_info.clone(),
+            #[cfg(feature = "virtio-balloon")]
+            source.memory_reclaimer(),
         );
         source
             .device_manager
@@ -1532,6 +1536,8 @@ pub(super) mod tests {
             false,
             Some(source.vm_config.clone()),
             source.shared_info.clone(),
+            #[cfg(feature = "virtio-balloon")]
+            source.memory_reclaimer(),
         );
         source
             .device_manager
@@ -1680,6 +1686,8 @@ pub(super) mod tests {
             false,
             Some(source.vm_config.clone()),
             source.shared_info.clone(),
+            #[cfg(feature = "virtio-balloon")]
+            source.memory_reclaimer(),
         );
         source
             .device_manager
@@ -1970,7 +1978,6 @@ pub(super) mod tests {
     #[test]
     #[cfg(feature = "virtio-balloon")]
     fn held_snapshot_preserves_cold_reclaimed_pages() {
-        use crate::address_space_manager::PrivateMemoryReclaimer;
         let (mut vm, real) = paused_counter_vm();
         let ram = vm.address_space.vm_memory().unwrap();
         let region = ram.iter().next().unwrap();
@@ -1989,10 +1996,7 @@ pub(super) mod tests {
             },
             0
         );
-        let reclaimer = PrivateMemoryReclaimer::new(
-            vm.vm_as().cloned().unwrap(),
-            vm.address_space.address_space().cloned().unwrap(),
-        );
+        let reclaimer = vm.memory_reclaimer().unwrap();
         ram.write_slice(&[0xa5; 8192], GuestAddress(0x6000))
             .unwrap();
         let allocated = backing.metadata().unwrap().blocks();
