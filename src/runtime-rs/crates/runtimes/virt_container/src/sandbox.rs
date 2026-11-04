@@ -22,7 +22,7 @@ use common::{
 };
 use common::{
     types::{SandboxConfig, SandboxExitInfo, SandboxStatus},
-    ContainerManager, Sandbox, SandboxNetworkEnv,
+    CheckpointContext, ContainerManager, Sandbox, SandboxNetworkEnv,
 };
 
 use containerd_shim_protos::events::task::{TaskExit, TaskOOM};
@@ -452,14 +452,34 @@ impl VirtSandbox {
         self.cancel_token.cancel();
     }
 
-    pub(crate) async fn snapshot_release(&self, deadline: tokio::time::Instant) -> Result<()> {
+    pub(crate) async fn snapshot_release(&self, context: &CheckpointContext) -> Result<()> {
+        let deadline = context.deadline;
         self.snapshot_quiesce(deadline).await?;
-        self.snapshot_hypervisor()?
+        let started = std::time::Instant::now();
+        let released = self
+            .snapshot_hypervisor()?
             .release_snapshot(deadline.into_std())
-            .await?;
+            .await;
+        info!(sl!(), "sandbox snapshot phase";
+            "sandbox_id" => self.sid.as_str(),
+            "operation_id" => context.operation.identity.operation_id.as_str(),
+            "generation" => context.operation.sequence,
+            "phase" => "native-release",
+            "duration_ms" => started.elapsed().as_secs_f64() * 1000.0,
+            "success" => released.is_ok());
+        released?;
         self.record_stop(0, SystemTime::now(), true).await;
         // Native release has joined the VMM and every device writer.
-        self.cleanup().await
+        let started = std::time::Instant::now();
+        let cleaned = self.cleanup().await;
+        info!(sl!(), "sandbox snapshot phase";
+            "sandbox_id" => self.sid.as_str(),
+            "operation_id" => context.operation.identity.operation_id.as_str(),
+            "generation" => context.operation.sequence,
+            "phase" => "host-cleanup",
+            "duration_ms" => started.elapsed().as_secs_f64() * 1000.0,
+            "success" => cleaned.is_ok());
+        cleaned
     }
 
     pub(crate) async fn prepare_cold_guest(&self, deadline: tokio::time::Instant) -> Result<()> {
@@ -537,11 +557,9 @@ impl VirtSandbox {
             .require_memory_restore_target()
     }
 
-    pub(crate) async fn connect_memory_guest(
-        &self,
-        generation: u64,
-        deadline: tokio::time::Instant,
-    ) -> Result<()> {
+    pub(crate) async fn connect_memory_guest(&self, context: &CheckpointContext) -> Result<()> {
+        let generation = context.operation.sequence;
+        let deadline = context.deadline;
         self.restore_pending.store(true, Ordering::Release);
         self.remember_vmm_process().await;
         let sandbox = self.clone();
@@ -553,6 +571,7 @@ impl VirtSandbox {
         self.inner.write().await.vmm_exit_watched = true;
         self.resource_manager.setup_after_memory_restore().await?;
         let native = self.snapshot_hypervisor()?;
+        let started = std::time::Instant::now();
         native
             .resume_snapshot(generation, deadline.into_std())
             .await?;
@@ -569,8 +588,23 @@ impl VirtSandbox {
             }
             tokio::task::yield_now().await;
         }
+        info!(sl!(), "sandbox snapshot phase";
+            "sandbox_id" => self.sid.as_str(),
+            "generation" => generation,
+            "operation_id" => context.operation.identity.operation_id.as_str(),
+            "phase" => "restore-transport",
+            "duration_ms" => started.elapsed().as_secs_f64() * 1000.0);
         let address = self.hypervisor.get_agent_socket().await?;
-        tokio::time::timeout_at(deadline, self.agent.start(&address)).await??;
+        let started = std::time::Instant::now();
+        let connected = tokio::time::timeout_at(deadline, self.agent.start(&address)).await;
+        info!(sl!(), "sandbox snapshot phase";
+            "sandbox_id" => self.sid.as_str(),
+            "generation" => generation,
+            "operation_id" => context.operation.identity.operation_id.as_str(),
+            "phase" => "restore-agent-connect",
+            "duration_ms" => started.elapsed().as_secs_f64() * 1000.0,
+            "success" => matches!(&connected, Ok(Ok(()))));
+        connected??;
         let mut inner = self.inner.write().await;
         inner.state = SandboxState::Running;
         inner.created_at = Some(SystemTime::now());

@@ -686,18 +686,41 @@ impl SandboxCheckpointRestore for KataSnapshot {
         let bound = session.bound.clone();
         let output = root.clone();
         let deadline = context.deadline.into_std();
-        let storage_job =
-            tokio::task::spawn_blocking(move || bound.capture(&output, fidelity, deadline));
+        let capture_started = std::time::Instant::now();
+        let operation_id = context.operation.identity.operation_id.clone();
+        let sandbox_id = context.operation.identity.sandbox_id.clone();
+        let generation = session.manifest.generation;
+        let storage_job = tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let captured = bound.capture(&output, fidelity, deadline);
+            info!(sl!(), "sandbox snapshot phase";
+                "operation_id" => operation_id.as_str(),
+                "sandbox_id" => sandbox_id.as_str(),
+                "generation" => generation,
+                "phase" => "capture-storage",
+                "start_offset_ms" => started.duration_since(capture_started).as_secs_f64() * 1000.0,
+                "duration_ms" => started.elapsed().as_secs_f64() * 1000.0,
+                "success" => captured.is_ok());
+            captured
+        });
         let archives = if let Some(native_directory) = native_directory {
             // Join every writer on failure, retaining the VM hold throughout.
-            let (native, archives) = tokio::join!(
-                native_control.save_snapshot(
-                    session.manifest.generation,
-                    deadline,
-                    native_directory.clone()
-                ),
-                storage_job,
-            );
+            let native_job = async {
+                let started = std::time::Instant::now();
+                let captured = native_control
+                    .save_snapshot(generation, deadline, native_directory.clone())
+                    .await;
+                info!(sl!(), "sandbox snapshot phase";
+                    "operation_id" => context.operation.identity.operation_id.as_str(),
+                    "sandbox_id" => context.operation.identity.sandbox_id.as_str(),
+                    "generation" => generation,
+                    "phase" => "capture-native",
+                    "start_offset_ms" => started.duration_since(capture_started).as_secs_f64() * 1000.0,
+                    "duration_ms" => started.elapsed().as_secs_f64() * 1000.0,
+                    "success" => captured.is_ok());
+                captured
+            };
+            let (native, archives) = tokio::join!(native_job, storage_job);
             native?;
             let archives = archives.context("storage capture supervisor failed")??;
             session.manifest.native_files =
@@ -717,6 +740,7 @@ impl SandboxCheckpointRestore for KataSnapshot {
                 .await
                 .context("storage capture supervisor failed")??
         };
+        let started = std::time::Instant::now();
         let storage = StorageDescriptor {
             version: 1,
             plan: session.manifest.plan.clone(),
@@ -735,6 +759,12 @@ impl SandboxCheckpointRestore for KataSnapshot {
             )?;
         }
         super::artifact::seal(&root, fidelity, deadline)?;
+        info!(sl!(), "sandbox snapshot phase";
+            "operation_id" => context.operation.identity.operation_id.as_str(),
+            "sandbox_id" => context.operation.identity.sandbox_id.as_str(),
+            "generation" => generation,
+            "phase" => "capture-seal",
+            "duration_ms" => started.elapsed().as_secs_f64() * 1000.0);
         session.sealed = true;
         Ok(())
     }
@@ -763,7 +793,7 @@ impl SandboxCheckpointRestore for KataSnapshot {
             SourceDisposition::Release if !session.released => {
                 self.sandbox.snapshot_retire();
                 self.containers.retire_checkpoint_tasks(context).await?;
-                self.sandbox.snapshot_release(context.deadline).await?;
+                self.sandbox.snapshot_release(context).await?;
                 session.released = true;
             }
             _ => {}
@@ -958,7 +988,9 @@ impl SandboxCheckpointRestore for KataSnapshot {
             );
             // Native generations are transient to this activation. A captured
             // generation must not outrun the fresh manager's operation sequence.
-            self.sandbox
+            let started = std::time::Instant::now();
+            let loaded = self
+                .sandbox
                 .snapshot_hypervisor()?
                 .load_snapshot(
                     context.operation.sequence,
@@ -966,10 +998,16 @@ impl SandboxCheckpointRestore for KataSnapshot {
                     directory,
                     image,
                 )
-                .await?;
-            self.sandbox
-                .connect_memory_guest(context.operation.sequence, context.deadline)
-                .await?;
+                .await;
+            info!(sl!(), "sandbox snapshot phase";
+                "operation_id" => context.operation.identity.operation_id.as_str(),
+                "sandbox_id" => context.operation.identity.sandbox_id.as_str(),
+                "generation" => context.operation.sequence,
+                "phase" => "restore-held-load",
+                "duration_ms" => started.elapsed().as_secs_f64() * 1000.0,
+                "success" => loaded.is_ok());
+            loaded?;
+            self.sandbox.connect_memory_guest(context).await?;
         } else {
             self.sandbox.prepare_cold_guest(context.deadline).await?;
             self.containers
@@ -1011,7 +1049,16 @@ impl SandboxCheckpointRestore for KataSnapshot {
             .clone()
             .context("restore is not prepared")?;
         if session.manifest.plan.fidelity == Fidelity::Memory {
-            self.sandbox.activate_memory_guest(context.deadline).await?;
+            let started = std::time::Instant::now();
+            let activated = self.sandbox.activate_memory_guest(context.deadline).await;
+            info!(sl!(), "sandbox snapshot phase";
+                "operation_id" => context.operation.identity.operation_id.as_str(),
+                "sandbox_id" => context.operation.identity.sandbox_id.as_str(),
+                "generation" => context.operation.sequence,
+                "phase" => "restore-guest-refresh",
+                "duration_ms" => started.elapsed().as_secs_f64() * 1000.0,
+                "success" => activated.is_ok());
+            activated?;
         } else {
             self.sandbox.snapshot_monitor().await?;
         }
@@ -1033,7 +1080,7 @@ impl SandboxCheckpointRestore for KataSnapshot {
         self.sandbox.snapshot_retire();
         self.containers.abort_memory_tasks(context.deadline).await?;
         if session.manifest.plan.fidelity == Fidelity::Memory {
-            self.sandbox.snapshot_release(context.deadline).await?;
+            self.sandbox.snapshot_release(context).await?;
         } else {
             self.sandbox.release_cold_guest(context.deadline).await?;
         }

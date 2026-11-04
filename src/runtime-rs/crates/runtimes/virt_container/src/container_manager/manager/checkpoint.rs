@@ -492,6 +492,7 @@ impl ContainerCheckpointRestore for VirtContainerManager {
         tasks: &[SandboxCheckpointTask],
         context: &CheckpointContext,
     ) -> Result<()> {
+        let started = std::time::Instant::now();
         budget(context)?;
         let mut session = tokio::time::timeout_at(context.deadline, self.checkpoint.lock())
             .await
@@ -534,6 +535,13 @@ impl ContainerCheckpointRestore for VirtContainerManager {
         if context.operation.identity.kind != common::snapshot::operation::OperationKind::Restore {
             *session = CheckpointTasks::default();
         }
+        info!(sl!(), "sandbox snapshot phase";
+            "operation_id" => context.operation.identity.operation_id.as_str(),
+            "sandbox_id" => context.operation.identity.sandbox_id.as_str(),
+            "generation" => context.operation.sequence,
+            "phase" => "tasks-resume",
+            "tasks" => tasks.len(),
+            "duration_ms" => started.elapsed().as_secs_f64() * 1000.0);
         Ok(())
     }
 
@@ -543,8 +551,19 @@ impl ContainerCheckpointRestore for VirtContainerManager {
         restored: &[RestoredSandboxTask],
         context: &CheckpointContext,
     ) -> Result<()> {
-        self.verify_checkpoint_agent(context.deadline, Fidelity::Memory)
-            .await?;
+        let started = std::time::Instant::now();
+        let ready = self
+            .verify_checkpoint_agent(context.deadline, Fidelity::Memory)
+            .await;
+        info!(sl!(), "sandbox snapshot phase";
+            "operation_id" => context.operation.identity.operation_id.as_str(),
+            "sandbox_id" => context.operation.identity.sandbox_id.as_str(),
+            "generation" => context.operation.sequence,
+            "phase" => "restore-agent-ready",
+            "duration_ms" => started.elapsed().as_secs_f64() * 1000.0,
+            "success" => ready.is_ok());
+        ready?;
+        let started = std::time::Instant::now();
         let mut session = tokio::time::timeout_at(context.deadline, self.checkpoint.lock()).await?;
         if session.operation_id.as_deref() == Some(context.operation.identity.operation_id.as_str())
             && session.frozen.len() == tasks.len()
@@ -590,6 +609,13 @@ impl ContainerCheckpointRestore for VirtContainerManager {
             }
             session.frozen.insert(task.task_id.clone());
         }
+        info!(sl!(), "sandbox snapshot phase";
+            "operation_id" => context.operation.identity.operation_id.as_str(),
+            "sandbox_id" => context.operation.identity.sandbox_id.as_str(),
+            "generation" => context.operation.sequence,
+            "phase" => "restore-tasks-adopt",
+            "tasks" => tasks.len(),
+            "duration_ms" => started.elapsed().as_secs_f64() * 1000.0);
         Ok(())
     }
 

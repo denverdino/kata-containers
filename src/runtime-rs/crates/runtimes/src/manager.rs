@@ -2557,30 +2557,43 @@ mod tests {
 
     #[tokio::test]
     async fn test_snapshot_transaction_finish_retry_does_not_recapture_or_change_intent() {
-        let root = tempfile::tempdir().unwrap();
-        let script = Arc::new(CheckpointScript {
-            fail_finish: true.into(),
-            ..Default::default()
-        });
-        let manager = checkpoint_manager(script.clone()).await;
-        let request = retryable_checkpoint(root.path(), "suspend");
-        assert!(manager
-            .handler_sandbox_message(request.clone())
-            .await
-            .is_err());
-        assert!(manager.operation_gate.mutation().is_err());
-        manager.handler_sandbox_message(request).await.unwrap();
-        assert_eq!(
-            script.steps(),
-            [
-                "validate",
-                "inventory",
-                "freeze",
-                "capture",
-                "release-native",
-                "release-native"
-            ]
-        );
+        use common::snapshot::operation::{OperationJournal, Outcome};
+        for intent in ["checkpoint", "suspend"] {
+            let root = tempfile::tempdir().unwrap();
+            let script = Arc::new(CheckpointScript {
+                fail_finish: true.into(),
+                ..Default::default()
+            });
+            let manager = checkpoint_manager(script.clone()).await;
+            let request = retryable_checkpoint(root.path(), intent);
+            assert!(manager
+                .handler_sandbox_message(request.clone())
+                .await
+                .is_err());
+            assert!(manager.operation_gate.mutation().is_err());
+            manager.handler_sandbox_message(request).await.unwrap();
+            let mut expected = vec!["validate", "inventory", "freeze", "capture"];
+            let outcome = if intent == "checkpoint" {
+                expected.extend(["resume-native", "resume-native", "thaw"]);
+                manager.operation_gate.mutation().unwrap().finish();
+                Outcome::Resumed
+            } else {
+                expected.extend(["release-native", "release-native"]);
+                assert!(manager.operation_gate.mutation().is_err());
+                Outcome::Released
+            };
+            assert_eq!(script.steps(), expected);
+            assert_eq!(
+                OperationJournal::open_existing(root.path(), "sandbox")
+                    .unwrap()
+                    .unwrap()
+                    .get("operation-1")
+                    .unwrap()
+                    .unwrap()
+                    .outcome,
+                Some(outcome)
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
