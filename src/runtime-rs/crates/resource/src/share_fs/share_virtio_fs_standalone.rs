@@ -6,11 +6,15 @@
 
 use std::time::Duration;
 use std::{collections::HashMap, path::Path, process::Stdio, sync::Arc};
+use std::{
+    fs::File,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
+};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::{Child, Command},
     sync::{
         mpsc::{channel, Receiver, Sender},
@@ -39,6 +43,7 @@ use crate::share_fs::{
 };
 
 const VIRTIOFSD_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const SCOPED_SNAPSHOT_CAPABILITY: &str = "snapshot-scoped-identity-v1";
 
 #[derive(Debug, Clone)]
 pub struct ShareVirtioFsStandaloneConfig {
@@ -56,6 +61,9 @@ pub struct ShareVirtioFsStandaloneConfig {
 struct ShareVirtioFsStandaloneInner {
     stop_tx: Option<watch::Sender<bool>>,
     watcher: Option<JoinHandle<Result<()>>>,
+    executable: Option<Arc<File>>,
+    executable_shape: Option<(u64, u64, u64, i64, i64, i64, i64)>,
+    scoped_snapshot: Option<bool>,
 }
 
 pub(crate) struct ShareVirtioFsStandalone {
@@ -63,6 +71,7 @@ pub(crate) struct ShareVirtioFsStandalone {
     config: ShareVirtioFsStandaloneConfig,
     share_fs_mount: Arc<dyn ShareFsMount>,
     mounted_info_set: Arc<Mutex<HashMap<String, MountedInfo>>>,
+    snapshot_control: std::sync::Mutex<Option<Arc<super::snapshot_policy::SnapshotFsControl>>>,
 }
 
 impl ShareVirtioFsStandalone {
@@ -77,7 +86,115 @@ impl ShareVirtioFsStandalone {
             },
             share_fs_mount: Arc::new(VirtiofsShareMount::new(id)),
             mounted_info_set: Arc::new(Mutex::new(HashMap::new())),
+            snapshot_control: std::sync::Mutex::new(None),
         })
+    }
+
+    async fn probe_scoped_snapshot(&self, deadline: tokio::time::Instant) -> Result<bool> {
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "virtiofsd capability deadline expired"
+        );
+        {
+            let inner = self.inner.read().await;
+            if let Some(supported) = inner.scoped_snapshot {
+                let original = inner
+                    .executable_shape
+                    .context("virtiofsd executable shape missing")?;
+                let pinned = inner
+                    .executable
+                    .as_ref()
+                    .context("virtiofsd executable missing")?;
+                ensure!(
+                    executable_shape(&pinned.metadata()?) == original
+                        && executable_shape(&std::fs::metadata(&self.config.virtio_fs_daemon)?)
+                            == original,
+                    "virtiofsd executable changed since capability admission"
+                );
+                return Ok(supported);
+            }
+            ensure!(
+                inner.watcher.is_none(),
+                "virtiofsd capability probe still has an owner"
+            );
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "virtiofsd capability deadline expired"
+        );
+        let executable = Arc::new(File::open(&self.config.virtio_fs_daemon)?);
+        let metadata = executable.metadata()?;
+        ensure!(
+            metadata.is_file(),
+            "virtiofsd executable is not a regular file"
+        );
+        let shape = executable_shape(&metadata);
+        let path = format!("/proc/{}/fd/{}", std::process::id(), executable.as_raw_fd());
+        let mut command = Command::new(path);
+        command
+            .arg("--print-capabilities")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut inner = self.inner.write().await;
+        ensure!(
+            inner.watcher.is_none(),
+            "virtiofsd capability probe already has an owner"
+        );
+        let mut child = command
+            .spawn()
+            .context("start virtiofsd capability probe")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("capture virtiofsd capabilities")?;
+        let (tx, _rx) = channel(100);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        inner.executable_shape = Some(shape);
+        inner.executable = Some(executable);
+        inner.stop_tx = Some(stop_tx);
+        inner.watcher = Some(tokio::spawn(run_virtiofsd(child, tx, stop_rx)));
+        drop(inner);
+        let result = tokio::time::timeout_at(deadline, async {
+            let mut bytes = Vec::new();
+            stdout.take(64 * 1024 + 1).read_to_end(&mut bytes).await?;
+            ensure!(
+                bytes.len() <= 64 * 1024,
+                "virtiofsd capabilities exceed limit"
+            );
+            let mut inner = self.inner.write().await;
+            let joined = inner
+                .watcher
+                .as_mut()
+                .context("virtiofsd capability ownership lost")?
+                .await;
+            inner.watcher = None;
+            inner.stop_tx = None;
+            joined??;
+            let supported = scoped_capability(&bytes)?;
+            if supported {
+                let parent = super::utils::get_host_shared_path(&self.config.id);
+                ensure_dir_exist(&parent)?;
+                let control = super::snapshot_policy::SnapshotFsControl::create(&parent)?;
+                *self.snapshot_control.lock().unwrap() = Some(Arc::new(control));
+            }
+            inner.scoped_snapshot = Some(supported);
+            Ok::<_, anyhow::Error>(supported)
+        })
+        .await;
+        match result {
+            Ok(Ok(supported)) => Ok(supported),
+            result => {
+                // The watcher retains Child on cancellation, so the resource
+                // manager can stop and join the probe through its usual cleanup.
+                self.shutdown_virtiofsd().await?;
+                match result {
+                    Ok(Err(error)) => Err(error),
+                    Err(error) => Err(error).context("virtiofsd capability deadline"),
+                    _ => unreachable!(),
+                }
+            }
+        }
     }
 
     fn virtiofsd_args(&self, sock_path: &str, disable_guest_selinux: bool) -> Result<Vec<String>> {
@@ -109,6 +226,8 @@ impl ShareVirtioFsStandalone {
     }
 
     async fn setup_virtiofsd(&self, h: &dyn Hypervisor) -> Result<()> {
+        self.probe_scoped_snapshot(tokio::time::Instant::now() + VIRTIOFSD_STOP_TIMEOUT)
+            .await?;
         let sock_path = generate_sock_path(&h.get_jailer_root().await?);
         let hypervisor_config = h.hypervisor_config().await;
         let disable_guest_selinux = hypervisor_config.disable_guest_selinux;
@@ -125,11 +244,44 @@ impl ShareVirtioFsStandalone {
             sock_path.clone()
         };
 
-        let args = self
+        let mut args = self
             .virtiofsd_args(&socket_path, disable_guest_selinux)
             .context("virtiofsd args")?;
 
-        let mut cmd = Command::new(&self.config.virtio_fs_daemon);
+        let control = self.snapshot_control.lock().unwrap().clone();
+        if control.is_some() {
+            ensure!(
+                !args
+                    .iter()
+                    .any(|arg| arg.starts_with("--snapshot-policy-dir-fd")),
+                "snapshot control argument is managed by ResourceManager"
+            );
+            args.push("--snapshot-policy-dir-fd=3".into());
+        }
+        let executable = self
+            .inner
+            .read()
+            .await
+            .executable
+            .clone()
+            .context("virtiofsd executable was not admitted")?;
+        let mut cmd = Command::new(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            executable.as_raw_fd()
+        ));
+        if let Some(control) = control {
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::dup2(control.directory.as_raw_fd(), 3) < 0
+                        || libc::fcntl(3, libc::F_SETFD, 0) < 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         let child_cmd = cmd.args(&args).stderr(Stdio::piped());
 
         selinux::apply_exec_label(
@@ -203,16 +355,58 @@ impl ShareVirtioFsStandalone {
             let _ = stop_tx.send(true);
         }
         if let Some(watcher) = inner.watcher.as_mut() {
-            timeout(VIRTIOFSD_STOP_TIMEOUT, watcher)
+            let joined = timeout(VIRTIOFSD_STOP_TIMEOUT, watcher)
                 .await
-                .context("timed out waiting for virtiofsd to exit")?
-                .context("virtiofsd watcher failed")??;
+                .context("timed out waiting for virtiofsd to exit")?;
+            // A completed JoinHandle must be removed even when the child failed.
+            // A timed-out/cancelled wait leaves it owned for the next cleanup.
+            inner.stop_tx = None;
+            inner.watcher = None;
+            joined.context("virtiofsd watcher failed")??;
         }
         inner.stop_tx = None;
         inner.watcher = None;
 
         Ok(())
     }
+}
+
+fn executable_shape(metadata: &std::fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    )
+}
+
+fn scoped_capability(bytes: &[u8]) -> Result<bool> {
+    ensure!(
+        bytes.len() <= 64 * 1024,
+        "virtiofsd capabilities exceed limit"
+    );
+    let document: serde_json::Value = serde_json::from_slice(bytes)?;
+    ensure!(
+        document.get("type").and_then(|v| v.as_str()) == Some("fs"),
+        "unexpected virtiofsd capability type"
+    );
+    let features = document
+        .get("features")
+        .and_then(|v| v.as_array())
+        .context("missing virtiofsd feature list")?;
+    ensure!(
+        features.len() <= 4096
+            && features
+                .iter()
+                .all(|v| v.as_str().is_some_and(|s| s.len() <= 128)),
+        "invalid virtiofsd feature list"
+    );
+    Ok(features
+        .iter()
+        .any(|feature| feature.as_str() == Some(SCOPED_SNAPSHOT_CAPABILITY)))
 }
 
 async fn run_virtiofsd(
@@ -236,7 +430,10 @@ async fn run_virtiofsd(
     });
 
     let status = tokio::select! {
-        status = child.wait() => status.context("wait for virtiofsd").map(|_| ()),
+        status = child.wait() => status.context("wait for virtiofsd").and_then(|status| {
+            ensure!(status.success(), "virtiofsd exited with {status}");
+            Ok(())
+        }),
         _ = async {
             while !*stop_rx.borrow_and_update() {
                 if stop_rx.changed().await.is_err() {
@@ -246,11 +443,33 @@ async fn run_virtiofsd(
         } => child.kill().await.context("kill virtiofsd"),
     };
     reader.abort();
+    match reader.await {
+        Ok(result) => result?,
+        Err(error) if error.is_cancelled() => {}
+        Err(error) => return Err(error).context("virtiofsd stderr reader failed"),
+    }
     status
 }
 
 #[async_trait]
 impl ShareFs for ShareVirtioFsStandalone {
+    async fn preflight_scoped_snapshot(&self, deadline: tokio::time::Instant) -> Result<bool> {
+        self.probe_scoped_snapshot(deadline).await
+    }
+
+    fn publish_snapshot_policy(
+        &self,
+        policy: &super::snapshot_policy::SnapshotFsPolicy,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        let control = self
+            .snapshot_control
+            .lock()
+            .unwrap()
+            .clone()
+            .context("virtiofsd lacks scoped snapshot identity")?;
+        control.publish(policy, deadline)
+    }
     fn get_share_fs_mount(&self) -> Arc<dyn ShareFsMount> {
         self.share_fs_mount.clone()
     }
@@ -353,5 +572,127 @@ mod tests {
         tx.send(()).unwrap();
         share.shutdown_virtiofsd().await.unwrap();
         assert!(share.inner.read().await.watcher.is_none());
+    }
+
+    #[test]
+    fn scoped_snapshot_capability_requires_exact_standard_profile() {
+        for (document, expected) in [
+            (r#"{"type":"fs","features":[]}"#, Some(false)),
+            (
+                r#"{"type":"fs","features":["snapshot-scoped-identity-v1"]}"#,
+                Some(true),
+            ),
+            (
+                r#"{"type":"fs","features":["snapshot-scoped-identity-v1-extra"]}"#,
+                Some(false),
+            ),
+            (
+                r#"{"type":"net","features":["snapshot-scoped-identity-v1"]}"#,
+                None,
+            ),
+            (
+                r#"{"type":"fs","features":["snapshot-scoped-identity-v1",0]}"#,
+                None,
+            ),
+            (r#"{"type":"fs"}"#, None),
+        ] {
+            assert_eq!(scoped_capability(document.as_bytes()).ok(), expected);
+        }
+        assert!(scoped_capability(&vec![b' '; 64 * 1024 + 1]).is_err());
+    }
+
+    #[tokio::test]
+    async fn scoped_snapshot_capability_expired_and_malformed_probe_leave_no_owner() {
+        let config = SharedFsInfo {
+            virtio_fs_daemon: "/bin/true".into(),
+            ..Default::default()
+        };
+        let share = ShareVirtioFsStandalone::new("probe", &config).unwrap();
+        assert!(share
+            .probe_scoped_snapshot(tokio::time::Instant::now())
+            .await
+            .is_err());
+        assert!(share.inner.read().await.executable.is_none());
+        assert!(share
+            .probe_scoped_snapshot(tokio::time::Instant::now() + Duration::from_secs(30))
+            .await
+            .is_err());
+        assert!(share.inner.read().await.watcher.is_none());
+        share.shutdown_virtiofsd().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_snapshot_capability_cancellation_retains_and_reaps_child() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("probe");
+        std::fs::write(&script, include_bytes!("tests/blocked-capabilities.sh")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["ready", "gate"] {
+            let path =
+                std::ffi::CString::new(root.path().join(name).as_os_str().as_encoded_bytes())
+                    .unwrap();
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        }
+        let ready = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join("ready"))
+            .await
+            .unwrap();
+        let _gate = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join("gate"))
+            .unwrap();
+        let config = SharedFsInfo {
+            virtio_fs_daemon: script.to_str().unwrap().into(),
+            ..Default::default()
+        };
+        let share = Arc::new(ShareVirtioFsStandalone::new("probe", &config).unwrap());
+        let owner = share.clone();
+        let probe = tokio::spawn(async move {
+            owner
+                .probe_scoped_snapshot(tokio::time::Instant::now() + Duration::from_secs(30))
+                .await
+        });
+        let mut ready = BufReader::new(ready);
+        let mut pid = String::new();
+        ready.read_line(&mut pid).await.unwrap();
+        let pid: i32 = pid.trim().parse().unwrap();
+        probe.abort();
+        assert!(probe.await.unwrap_err().is_cancelled());
+        assert!(share.inner.read().await.watcher.is_some());
+        share.shutdown_virtiofsd().await.unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert!(share.inner.read().await.watcher.is_none());
+    }
+
+    #[tokio::test]
+    async fn scoped_snapshot_capability_cache_is_bound_to_pinned_asset() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("daemon");
+        std::fs::write(&path, b"first").unwrap();
+        let executable = Arc::new(File::open(&path).unwrap());
+        let config = SharedFsInfo {
+            virtio_fs_daemon: path.to_str().unwrap().into(),
+            ..Default::default()
+        };
+        let share = ShareVirtioFsStandalone::new("probe", &config).unwrap();
+        {
+            let mut inner = share.inner.write().await;
+            inner.executable_shape = Some(executable_shape(&executable.metadata().unwrap()));
+            inner.executable = Some(executable);
+            inner.scoped_snapshot = Some(false);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        assert!(!share.probe_scoped_snapshot(deadline).await.unwrap());
+        std::fs::rename(&path, root.path().join("old")).unwrap();
+        std::fs::write(path, b"first").unwrap();
+        assert!(share.probe_scoped_snapshot(deadline).await.is_err());
     }
 }

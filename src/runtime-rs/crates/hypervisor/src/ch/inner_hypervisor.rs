@@ -22,13 +22,11 @@ use ch_config::{
         cloud_hypervisor_vm_create, cloud_hypervisor_vm_info, cloud_hypervisor_vm_pause,
         cloud_hypervisor_vm_resize, cloud_hypervisor_vm_restore, cloud_hypervisor_vm_resume,
         cloud_hypervisor_vm_snapshot, cloud_hypervisor_vm_start, cloud_hypervisor_vmm_ping,
-        cloud_hypervisor_vmm_shutdown, RestoreConfig, VmSnapshotConfig,
+        RestoreConfig, VmSnapshotConfig,
     },
     VmResize,
 };
 use ch_config::{NamedHypervisorConfig, State, VmConfig};
-use core::future::poll_fn;
-use futures::future::join_all;
 use kata_types::capabilities::{Capabilities, CapabilityBits};
 use kata_types::config::default::DEFAULT_CH_ROOTFS_TYPE;
 use kata_types::config::hypervisor::RootlessUser;
@@ -40,6 +38,7 @@ use std::convert::TryFrom;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::BufReader;
@@ -95,9 +94,12 @@ impl CloudHypervisorInner {
 
         let enable_debug = cfg.debug_info.enable_debug;
 
-        // Note that the configuration option hypervisor.block_device_driver is not used.
-        // NVDIMM is not supported for Cloud Hypervisor.
-        let rootfs_driver = VM_ROOTFS_DRIVER_BLK;
+        // The VM boot image driver is independent of container block devices.
+        let rootfs_driver = if cfg.boot_info.vm_rootfs_driver == crate::VM_ROOTFS_DRIVER_PMEM {
+            crate::VM_ROOTFS_DRIVER_PMEM
+        } else {
+            VM_ROOTFS_DRIVER_BLK
+        };
 
         let rootfs_type = match cfg.boot_info.rootfs_type.is_empty() {
             true => DEFAULT_CH_ROOTFS_TYPE,
@@ -441,7 +443,7 @@ impl CloudHypervisorInner {
         Ok(())
     }
 
-    async fn cloud_hypervisor_launch(&mut self, _timeout_secs: i32) -> Result<()> {
+    pub(super) async fn cloud_hypervisor_launch(&mut self, _timeout_secs: i32) -> Result<()> {
         self.cloud_hypervisor_ensure_not_launched().await?;
 
         let cfg = &self.config;
@@ -465,6 +467,7 @@ impl CloudHypervisorInner {
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
 
         cmd.env("RUST_BACKTRACE", "full");
 
@@ -511,7 +514,9 @@ impl CloudHypervisorInner {
             let _pre = cmd.pre_exec(move || {
                 if let Some(netns_path) = &netns {
                     let netns_fd = std::fs::File::open(netns_path);
-                    let _ = setns(&netns_fd?, CloneFlags::CLONE_NEWNET).context("set netns failed");
+                    setns(&netns_fd?, CloneFlags::CLONE_NEWNET).map_err(|error| {
+                        std::io::Error::other(format!("set netns failed: {error}"))
+                    })?;
                 }
                 if let Some(user) = &user {
                     set_process_credentials(user)
@@ -523,11 +528,6 @@ impl CloudHypervisorInner {
         }
 
         debug!(sl!(), "launching {} as: {:?}", CH_NAME, cmd);
-
-        let child = cmd.spawn().context(format!("{CH_NAME} spawn failed"))?;
-
-        // Save process PID
-        self.pid = child.id();
 
         let shutdown = self
             .shutdown_rx
@@ -541,6 +541,9 @@ impl CloudHypervisorInner {
             .take()
             .ok_or_else(|| anyhow!("no exit notify"))?;
 
+        let child = cmd.spawn().context(format!("{CH_NAME} spawn failed"))?;
+        self.pid = child.id();
+
         let ch_outputlogger_task =
             tokio::spawn(cloud_hypervisor_log_output(child, shutdown, exit_notify));
 
@@ -549,48 +552,6 @@ impl CloudHypervisorInner {
         self.tasks = Some(tasks);
 
         Ok(())
-    }
-
-    async fn cloud_hypervisor_shutdown(&mut self) -> Result<()> {
-        let response = cloud_hypervisor_vmm_shutdown(&self.api_socket)
-            .await
-            .context("shutdown failed")?;
-
-        if let Some(detail) = response {
-            debug!(sl!(), "shutdown response: {:?}", detail);
-        }
-
-        // Trigger a controlled shutdown
-        self.shutdown_tx
-            .as_mut()
-            .ok_or("no shutdown channel")
-            .map_err(|e| anyhow!(e))?
-            .send(true)
-            .map_err(|e| anyhow!(e).context("failed to request shutdown"))?;
-
-        let tasks = self
-            .tasks
-            .take()
-            .ok_or("no tasks")
-            .map_err(|e| anyhow!(e))?;
-
-        let results = join_all(tasks).await;
-
-        let mut wait_errors: Vec<tokio::task::JoinError> = vec![];
-
-        for result in results {
-            if let Err(e) = result {
-                eprintln!("wait task error: {e:#?}");
-
-                wait_errors.push(e);
-            }
-        }
-
-        if wait_errors.is_empty() {
-            Ok(())
-        } else {
-            Err(anyhow!("wait all tasks failed: {:#?}", wait_errors))
-        }
     }
 
     #[allow(dead_code)]
@@ -696,23 +657,6 @@ impl CloudHypervisorInner {
         }
 
         self.state = VmmState::VmRunning;
-
-        Ok(())
-    }
-
-    pub(crate) async fn stop_vm(&mut self) -> Result<()> {
-        // If the container workload exits, this method gets called. However,
-        // the container manager always makes a ShutdownContainer request,
-        // which results in this method being called potentially a second
-        // time. Without this check, we'll return an error representing EPIPE
-        // since the CH API socket is at that point invalid.
-        if self.state != VmmState::VmRunning {
-            return Ok(());
-        }
-
-        self.state = VmmState::NotReady;
-
-        self.cloud_hypervisor_shutdown().await?;
 
         Ok(())
     }
@@ -971,42 +915,39 @@ impl CloudHypervisorInner {
     }
 }
 
-// Log all output from the CH process until a shutdown signal is received.
-// When that happens, stop logging and wait for the child process to finish
-// before returning.
+// Output streams can close before the VMM exits. Retain ownership until wait()
+// confirms exit, and notify the sandbox only after the process is reaped.
 async fn cloud_hypervisor_log_output(
     mut child: Child,
     mut shutdown: Receiver<bool>,
     exit_notify: mpsc::Sender<i32>,
 ) -> Result<()> {
-    let stdout = child
-        .stdout
-        .as_mut()
-        .ok_or("failed to get child stdout")
-        .map_err(|e| anyhow!(e))?;
+    let mut stdout_reader = BufReader::new(child.stdout.take().context("missing CH stdout")?);
+    let mut stderr_reader = BufReader::new(child.stderr.take().context("missing CH stderr")?);
+    let mut stdout_buffer = Vec::new();
+    let mut stderr_buffer = Vec::new();
+    let mut stdout_open = true;
+    let mut stderr_open = true;
+    let mut output_error = None;
 
-    let stdout_reader = BufReader::new(stdout);
-    let mut stdout_lines = stdout_reader.lines();
-
-    let stderr = child
-        .stderr
-        .as_mut()
-        .ok_or("failed to get child stderr")
-        .map_err(|e| anyhow!(e))?;
-
-    let stderr_reader = BufReader::new(stderr);
-    let mut stderr_lines = stderr_reader.lines();
-
-    loop {
+    let status = loop {
         tokio::select! {
             _ = shutdown.changed() => {
                 info!(sl!(), "got shutdown request");
-                break;
+                // kill() waits as well as signalling. A failed stop must not
+                // publish an exit confirmation or release resource accounting.
+                child.kill().await.context("stop CH process")?;
+                break child.wait().await.context("reap stopped CH process")?;
             },
-            stderr_line = poll_fn(|cx| Pin::new(&mut stderr_lines).poll_next_line(cx)) => {
-                if let Ok(line) = stderr_line {
-                    let line = line.ok_or("missing stderr line").map_err(|e| anyhow!(e))?;
-
+            status = child.wait() => {
+                break status.context("reap CH process")?;
+            },
+            stderr_line = stderr_reader.read_until(b'\n', &mut stderr_buffer), if stderr_open => {
+                match stderr_line {
+                    Ok(0) => stderr_open = false,
+                    Ok(_) => {
+                    let decoded = String::from_utf8_lossy(&stderr_buffer);
+                    let line = decoded.trim_end_matches(['\r', '\n']);
                     match parse_ch_log_level(&line) {
                         CloudHypervisorLogLevel::Trace => trace!(sl!(), "{:?}", line; "stream" => "stderr"),
                         CloudHypervisorLogLevel::Debug => debug!(sl!(), "{:?}", line; "stream" => "stderr"),
@@ -1014,12 +955,22 @@ async fn cloud_hypervisor_log_output(
                         CloudHypervisorLogLevel::Error => error!(sl!(), "{:?}", line; "stream" => "stderr"),
                         _ => info!(sl!(), "{:?}", line; "stream" => "stderr"),
                     }
+                    stderr_buffer.clear();
+                    }
+                    Err(error) => {
+                        error!(sl!(), "read CH stderr: {}", error);
+                        output_error = Some(error);
+                        child.kill().await.context("stop CH after stderr failure")?;
+                        break child.wait().await.context("reap CH after stderr failure")?;
+                    }
                 }
             },
-            stdout_line = poll_fn(|cx| Pin::new(&mut stdout_lines).poll_next_line(cx)) => {
-                if let Ok(line) = stdout_line {
-                    let line = line.ok_or("missing stdout line").map_err(|e| anyhow!(e))?;
-
+            stdout_line = stdout_reader.read_until(b'\n', &mut stdout_buffer), if stdout_open => {
+                match stdout_line {
+                    Ok(0) => stdout_open = false,
+                    Ok(_) => {
+                    let decoded = String::from_utf8_lossy(&stdout_buffer);
+                    let line = decoded.trim_end_matches(['\r', '\n']);
                     match parse_ch_log_level(&line) {
                         CloudHypervisorLogLevel::Trace => trace!(sl!(), "{:?}", line; "stream" => "stdout"),
                         CloudHypervisorLogLevel::Debug => debug!(sl!(), "{:?}", line; "stream" => "stdout"),
@@ -1027,15 +978,26 @@ async fn cloud_hypervisor_log_output(
                         CloudHypervisorLogLevel::Error => error!(sl!(), "{:?}", line; "stream" => "stdout"),
                         _ => info!(sl!(), "{:?}", line; "stream" => "stdout"),
                     }
+                    stdout_buffer.clear();
+                    }
+                    Err(error) => {
+                        error!(sl!(), "read CH stdout: {}", error);
+                        output_error = Some(error);
+                        child.kill().await.context("stop CH after stdout failure")?;
+                        break child.wait().await.context("reap CH after stdout failure")?;
+                    }
                 }
             },
         };
-    }
-
-    // Note that this kills _and_ waits for the process!
-    let _ = child.kill().await;
-    if let Ok(status) = child.wait().await {
-        let _ = exit_notify.try_send(status.code().unwrap_or(0));
+    };
+    let code = status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+    exit_notify
+        .try_send(code)
+        .context("notify CH process exit")?;
+    if let Some(error) = output_error {
+        return Err(error).context("CH output failed before process exit");
     }
 
     Ok(())
@@ -1085,6 +1047,225 @@ mod tests {
 
     use std::fs::{self, File};
     use tempfile::Builder;
+
+    #[tokio::test]
+    async fn snapshot_ch_output_eof_retains_the_child_until_reaped() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut child = Command::new("sh")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/testdata/ch-closed-output.sh"
+            ))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        // Observe actual EOF while stdin still holds the child alive.
+        let mut output = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            child.stdout.as_mut().unwrap().read_to_end(&mut output),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            child.stderr.as_mut().unwrap().read_to_end(&mut output),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        let (_stop, stopping) = tokio::sync::watch::channel(false);
+        let (exited, mut exit) = mpsc::channel(1);
+        let monitor = tokio::spawn(cloud_hypervisor_log_output(child, stopping, exited));
+        input.write_all(b"7\n").await.unwrap();
+        drop(input);
+        tokio::time::timeout(Duration::from_secs(5), monitor)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit.recv().await, Some(7));
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[tokio::test]
+    async fn snapshot_ch_shutdown_reaps_and_preserves_signal_status() {
+        for disconnected in [false, true] {
+            let mut child = Command::new("sh")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/testdata/ch-closed-output.sh"
+                ))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap();
+            let _input = child.stdin.take().unwrap();
+            let (stop, stopping) = tokio::sync::watch::channel(false);
+            if !disconnected {
+                stop.send(true).unwrap();
+            }
+            drop(stop);
+            let (exited, mut exit) = mpsc::channel(1);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                cloud_hypervisor_log_output(child, stopping, exited),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(exit.recv().await, Some(128 + libc::SIGKILL));
+            assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_ch_stop_reaps_partial_start_without_api() {
+        use crate::Hypervisor;
+        for state in [
+            VmmState::NotReady,
+            VmmState::VmmServerReady,
+            VmmState::VmRunning,
+        ] {
+            let hypervisor = crate::ch::CloudHypervisor::new();
+            let mut child = Command::new("sh")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/testdata/ch-closed-output.sh"
+                ))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap();
+            let _input = child.stdin.take().unwrap();
+            let mut inner = hypervisor.inner.write().await;
+            inner.pid = Some(pid);
+            inner.state = state;
+            let stopping = inner.shutdown_rx.as_ref().unwrap().clone();
+            let exited = inner.exit_notify.take().unwrap();
+            inner.tasks = Some(vec![tokio::spawn(cloud_hypervisor_log_output(
+                child, stopping, exited,
+            ))]);
+            drop(inner);
+            hypervisor.stop_vm().await.unwrap();
+            assert!(!Path::new(&format!("/proc/{pid}")).exists());
+            assert_eq!(hypervisor.wait_vm().await.unwrap(), 128 + libc::SIGKILL);
+            assert!(hypervisor.inner.read().await.pid.is_none());
+            hypervisor.stop_vm().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_ch_native_release_confirms_child_reaped() {
+        use crate::{snapshot::SnapshotHypervisor, Hypervisor};
+        let hypervisor = crate::ch::CloudHypervisor::new();
+        let mut child = Command::new("sh")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/testdata/ch-closed-output.sh"
+            ))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let _input = child.stdin.take().unwrap();
+        let mut inner = hypervisor.inner.write().await;
+        inner.pid = Some(pid);
+        inner.state = VmmState::VmRunning;
+        let stopping = inner.shutdown_rx.as_ref().unwrap().clone();
+        let exited = inner.exit_notify.take().unwrap();
+        inner.tasks = Some(vec![tokio::spawn(cloud_hypervisor_log_output(
+            child, stopping, exited,
+        ))]);
+        drop(inner);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        hypervisor.release_snapshot(deadline).await.unwrap();
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert_eq!(hypervisor.wait_vm().await.unwrap(), 128 + libc::SIGKILL);
+        hypervisor.release_snapshot(deadline).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_ch_binary_output_keeps_draining_before_exit() {
+        use std::os::fd::AsRawFd;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut ready = tokio::net::UnixStream::from_std(reader).unwrap();
+        let mut command = Command::new("sh");
+        command
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/testdata/ch-closed-output.sh"
+            ))
+            .arg("binary")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(writer.as_raw_fd(), 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        let pid = child.id().unwrap();
+        let pipe_capacity = unsafe {
+            libc::fcntl(
+                child.stdout.as_ref().unwrap().as_raw_fd(),
+                libc::F_GETPIPE_SZ,
+            )
+        };
+        assert!(pipe_capacity > 0);
+        let mut input = child.stdin.take().unwrap();
+        input
+            .write_all(format!("{}\n", pipe_capacity / 65536 + 2).as_bytes())
+            .await
+            .unwrap();
+        let (_stop, stopping) = tokio::sync::watch::channel(false);
+        let (exited, mut exit) = mpsc::channel(1);
+        let monitor = tokio::spawn(cloud_hypervisor_log_output(child, stopping, exited));
+        // The child writes more than pipe capacity after an invalid UTF-8 line.
+        // Its separate acknowledgment proves the monitor continued draining.
+        let mut witness = [0; 6];
+        tokio::time::timeout(Duration::from_secs(5), ready.read_exact(&mut witness))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&witness, b"ready\n");
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+        input.write_all(b"7\n").await.unwrap();
+        drop(input);
+        tokio::time::timeout(Duration::from_secs(5), monitor)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit.recv().await, Some(7));
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
 
     #[actix_rt::test]
     async fn test_network_device_hotplug_capability() {
@@ -1155,6 +1336,26 @@ mod tests {
         ch.config.guest_extension_images.clear();
         let params = ch.get_kernel_params().await.unwrap();
         assert!(!params.contains("kata.extension."));
+    }
+
+    #[actix_rt::test]
+    async fn snapshot_ch_pmem_boot_kernel_params() {
+        let mut ch = CloudHypervisorInner::default();
+        let mut cfg = HypervisorConfig::default();
+        cfg.boot_info.vm_rootfs_driver = crate::VM_ROOTFS_DRIVER_PMEM.into();
+        cfg.boot_info.rootfs_type = "ext4".into();
+        ch.set_hypervisor_config(cfg);
+        assert_eq!(
+            ch.config.boot_info.vm_rootfs_driver,
+            crate::VM_ROOTFS_DRIVER_PMEM
+        );
+        let params = ch.get_kernel_params().await.unwrap();
+        assert!(params.contains("root=/dev/pmem0p1"), "{params}");
+        assert!(
+            params.contains("rootflags=dax,data=ordered,errors=remount-ro ro"),
+            "{params}"
+        );
+        assert!(!params.contains("root=/dev/vda1"), "{params}");
     }
 
     #[actix_rt::test]

@@ -25,3 +25,8 @@ runtimes = { workspace = true }
 
 [package.metadata.cargo-machete]
 ignored = ["slog-scope"]
+
+[dev-dependencies]
+protobuf = { workspace = true }
+protocols = { workspace = true }
+tempfile = { workspace = true }

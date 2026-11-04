@@ -42,7 +42,7 @@ impl DragonballInner {
 
         if !self.config.security_info.disable_seccomp {
             let seccomp =
-                HashMap::from([(ALL_THREADS.to_string(), get_seccomp_filter(ALL_THREADS))]);
+                HashMap::from([(ALL_THREADS.to_string(), get_seccomp_filter(ALL_THREADS)?)]);
             self.vmm_instance.set_seccomp(seccomp);
         }
 

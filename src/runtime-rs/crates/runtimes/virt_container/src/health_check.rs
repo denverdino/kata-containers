@@ -1,127 +1,117 @@
 // Copyright (c) 2019-2022 Alibaba Cloud
 // Copyright (c) 2019-2022 Ant Group
-//
 // SPDX-License-Identifier: Apache-2.0
-//
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use agent::Agent;
-use anyhow::Context;
-use tokio::sync::{mpsc, Mutex};
+use anyhow::{ensure, Context, Result};
+use tokio::{
+    sync::Mutex,
+    task::JoinHandle,
+    time::{timeout_at, Instant},
+};
+use tokio_util::sync::CancellationToken;
 
-/// monitor check interval 30s
 const HEALTH_CHECK_TIMER_INTERVAL: u64 = 30;
+const VERSION_CHECK_THRESHOLD: u64 = 10;
 
-/// version check threshold 5min
-const VERSION_CHECK_THRESHOLD: u64 = 5 * 60 / HEALTH_CHECK_TIMER_INTERVAL;
-
-/// health check stop channel buffer size
-const HEALTH_CHECK_STOP_CHANNEL_BUFFER_SIZE: usize = 1;
+struct Monitor {
+    stop: CancellationToken,
+    job: JoinHandle<()>,
+}
 
 pub struct HealthCheck {
     pub keep_alive: bool,
     keep_abnormal: bool,
-    stop_tx: mpsc::Sender<()>,
-    stop_rx: Arc<Mutex<mpsc::Receiver<()>>>,
+    monitor: Mutex<Option<Monitor>>,
 }
 
 impl HealthCheck {
-    pub fn new(keep_alive: bool, keep_abnormal: bool) -> HealthCheck {
-        let (tx, rx) = mpsc::channel(HEALTH_CHECK_STOP_CHANNEL_BUFFER_SIZE);
-        HealthCheck {
+    pub fn new(keep_alive: bool, keep_abnormal: bool) -> Self {
+        Self {
             keep_alive,
             keep_abnormal,
-            stop_tx: tx,
-            stop_rx: Arc::new(Mutex::new(rx)),
+            monitor: Mutex::new(None),
         }
     }
 
-    pub fn start(&self, id: &str, agent: Arc<dyn Agent>) {
+    pub async fn start(&self, id: &str, agent: Arc<dyn Agent>) -> Result<()> {
         if !self.keep_alive {
-            return;
+            return Ok(());
         }
-        let id = id.to_string();
-
-        info!(sl!(), "start runtime keep alive");
-
-        let stop_rx = self.stop_rx.clone();
+        let mut monitor = self.monitor.lock().await;
+        if let Some(running) = monitor.as_ref() {
+            ensure!(
+                !running.stop.is_cancelled(),
+                "health monitor is still stopping"
+            );
+            return Ok(());
+        }
+        let id = id.to_owned();
+        let stop = CancellationToken::new();
+        let stopping = stop.clone();
         let keep_abnormal = self.keep_abnormal;
-        tokio::spawn(async move {
-            let mut version_check_threshold_count = 0;
-
+        let job = tokio::spawn(async move {
+            let mut versions = 0;
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(HEALTH_CHECK_TIMER_INTERVAL))
-                    .await;
-                let mut stop_rx = stop_rx.lock().await;
-                match stop_rx.try_recv() {
-                    Ok(_) => {
-                        info!(sl!(), "revive stop {} monitor signal", id);
+                tokio::select! {
+                    biased;
+                    _ = stopping.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(HEALTH_CHECK_TIMER_INTERVAL)) => {}
+                }
+                let result = tokio::select! {
+                    biased;
+                    _ = stopping.cancelled() => break,
+                    result = agent.check(agent::CheckRequest::new("")) => result,
+                };
+                if let Err(error) = result {
+                    if stopping.is_cancelled() {
                         break;
                     }
-
-                    Err(mpsc::error::TryRecvError::Empty) => {
-                        // check agent
-                        match agent
-                            .check(agent::CheckRequest::new(""))
-                            .await
-                            .context("check health")
-                        {
-                            Ok(_) => {
-                                debug!(sl!(), "check {} agent health successfully", id);
-                                version_check_threshold_count += 1;
-                                if version_check_threshold_count >= VERSION_CHECK_THRESHOLD {
-                                    // need to check version
-                                    version_check_threshold_count = 0;
-                                    if let Ok(v) = agent
-                                        .version(agent::CheckRequest::new(""))
-                                        .await
-                                        .context("check version")
-                                    {
-                                        info!(sl!(), "agent {}", v.agent_version)
-                                    }
-                                }
-                                continue;
-                            }
-                            Err(e) => {
-                                error!(sl!(), "failed to do {} agent health check: {}", id, e);
-                                if let Err(mpsc::error::TryRecvError::Empty) = stop_rx.try_recv() {
-                                    error!(sl!(), "failed to receive stop monitor signal");
-                                    if !keep_abnormal {
-                                        ::std::process::exit(1);
-                                    }
-                                } else {
-                                    info!(sl!(), "wait to exit {}", id);
-                                    break;
-                                }
-                            }
+                    error!(sl!(), "failed to check {} agent health: {}", id, error);
+                    if !keep_abnormal {
+                        std::process::exit(1);
+                    }
+                    continue;
+                }
+                versions += 1;
+                if versions == VERSION_CHECK_THRESHOLD {
+                    versions = 0;
+                    tokio::select! {
+                        biased;
+                        _ = stopping.cancelled() => break,
+                        result = agent.version(agent::CheckRequest::new("")) => {
+                            if let Ok(version) = result { info!(sl!(), "agent {}", version.agent_version); }
                         }
-                    }
-
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        warn!(sl!(), "{} monitor channel has broken", id);
-                        break;
                     }
                 }
             }
         });
+        *monitor = Some(Monitor { stop, job });
+        Ok(())
+    }
+
+    /// Retain the job on timeout so retries cannot start a second monitor while
+    /// the old one can still observe an expected Agent disconnect.
+    pub async fn quiesce(&self, deadline: Instant) -> Result<()> {
+        let mut monitor = timeout_at(deadline, self.monitor.lock())
+            .await
+            .context("waiting for health monitor ownership")?;
+        if let Some(running) = monitor.as_mut() {
+            running.stop.cancel();
+            let joined = timeout_at(deadline, &mut running.job)
+                .await
+                .context("joining health monitor")?;
+            *monitor = None;
+            joined.context("health monitor failed")?;
+        }
+        Ok(())
     }
 
     pub async fn stop(&self) {
-        if !self.keep_alive {
-            return;
-        }
-        info!(sl!(), "stop runtime keep alive");
-        match self.stop_tx.try_send(()) {
-            Ok(()) => {}
-            // Both teardown paths signal this, and a blocking send on the
-            // single-slot channel would stall the second one.
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                debug!(sl!(), "monitor stop already signalled");
-            }
-            Err(e) => {
-                warn!(sl!(), "failed send monitor channel. {:?}", e);
-            }
+        if let Err(error) = self.quiesce(Instant::now() + Duration::from_secs(20)).await {
+            error!(sl!(), "health monitor stop was not confirmed: {:#}", error);
         }
     }
 }

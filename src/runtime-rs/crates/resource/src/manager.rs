@@ -45,6 +45,21 @@ impl std::fmt::Debug for ResourceManager {
 }
 
 impl ResourceManager {
+    pub async fn preflight_scoped_snapshot(&self, deadline: tokio::time::Instant) -> Result<bool> {
+        let mut inner = self.inner.write().await;
+        inner.preflight_scoped_snapshot(deadline).await
+    }
+
+    pub async fn publish_snapshot_policy(
+        &self,
+        policy: &crate::share_fs::snapshot_policy::SnapshotFsPolicy,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        self.inner
+            .read()
+            .await
+            .publish_snapshot_policy(policy, deadline)
+    }
     pub async fn new(
         sid: &str,
         agent: Arc<dyn Agent>,
@@ -88,6 +103,11 @@ impl ResourceManager {
     pub async fn setup_after_start_vm(&self) -> Result<()> {
         let mut inner = self.inner.write().await;
         inner.setup_after_start_vm().await
+    }
+
+    pub async fn setup_after_memory_restore(&self) -> Result<()> {
+        let inner = self.inner.write().await;
+        inner.setup_after_memory_restore().await
     }
 
     /// Poll the netns until interfaces exist, then configure the guest (Docker 26+).
@@ -183,10 +203,11 @@ impl ResourceManager {
         bundle_path: &str,
         rootfs_mounts: &[Mount],
         annotations: &HashMap<String, String>,
+        restore: Option<crate::rootfs::RootfsRestore>,
     ) -> Result<Arc<dyn Rootfs>> {
         let inner = self.inner.read().await;
         inner
-            .handler_rootfs(cid, root, bundle_path, rootfs_mounts, annotations)
+            .handler_rootfs(cid, root, bundle_path, rootfs_mounts, annotations, restore)
             .await
     }
 

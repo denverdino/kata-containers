@@ -195,7 +195,10 @@ impl CgroupManager for Manager {
     }
 
     fn freeze(&self, state: FreezerState) -> Result<()> {
-        let freezer_controller: &FreezerController = self.cgroup.controller_of().unwrap();
+        let freezer_controller: &FreezerController = self
+            .cgroup
+            .controller_of()
+            .context("freezer controller is unavailable")?;
         match state {
             FreezerState::Thawed => {
                 freezer_controller.thaw()?;
@@ -209,6 +212,21 @@ impl CgroupManager for Manager {
         }
 
         Ok(())
+    }
+
+    fn freezer_state(&self) -> Result<FreezerState> {
+        let controller: &FreezerController = self
+            .cgroup
+            .controller_of()
+            .context("freezer controller is unavailable")?;
+        if self.cgroup.v2() {
+            // cgroup.freeze is the requested value. Only cgroup.events proves
+            // that every task and descendant has reached the frozen state.
+            return parse_freezer_events(&std::fs::read_to_string(
+                controller.path().join("cgroup.events"),
+            )?);
+        }
+        Ok(controller.state()?)
     }
 
     fn destroy(&self) -> Result<()> {
@@ -307,6 +325,26 @@ impl CgroupManager for Manager {
     fn name(&self) -> &str {
         "cgroupfs"
     }
+}
+
+fn parse_freezer_events(content: &str) -> Result<FreezerState> {
+    let mut frozen = None;
+    for line in content.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.first() != Some(&"frozen") {
+            continue;
+        }
+        anyhow::ensure!(
+            fields.len() == 2 && frozen.is_none(),
+            "invalid cgroup frozen event"
+        );
+        frozen = Some(match fields[1] {
+            "0" => FreezerState::Thawed,
+            "1" => FreezerState::Frozen,
+            _ => anyhow::bail!("invalid cgroup frozen value"),
+        });
+    }
+    frozen.context("cgroup.events has no frozen completion state")
 }
 
 fn set_network_resources(
@@ -1442,6 +1480,30 @@ mod tests {
     };
     use crate::cgroups::DevicesCgroupInfo;
     use crate::container::DEFAULT_DEVICES;
+
+    #[test]
+    fn freezer_completion_requires_actual_cgroup_event() {
+        use crate::cgroups_rs::FreezerState;
+        for (content, expected) in [
+            ("populated 1\nfrozen 0\n", FreezerState::Thawed),
+            ("populated 1\nfrozen 1\n", FreezerState::Frozen),
+        ] {
+            assert!(matches!(
+                (super::parse_freezer_events(content).unwrap(), expected),
+                (FreezerState::Frozen, FreezerState::Frozen)
+                    | (FreezerState::Thawed, FreezerState::Thawed)
+            ));
+        }
+        for content in [
+            "populated 1\n",
+            "1\n",
+            "frozen 2\n",
+            "frozen\n",
+            "frozen 1\nfrozen 0\n",
+        ] {
+            assert!(super::parse_freezer_events(content).is_err());
+        }
+    }
 
     #[test]
     fn test_cgroup_path_under_root_trims_absolute_cpath() {

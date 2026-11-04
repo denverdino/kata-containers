@@ -15,8 +15,9 @@
 //! the future.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -68,14 +69,20 @@ impl DanInner {
     /// by CNI plugins. Respective endpoint and network_info are retrieved
     /// from the devices, and compose NetworkEntity.
     async fn new(config: &DanNetworkConfig, dev_mgr: &Arc<RwLock<DeviceManager>>) -> Result<Self> {
-        let json_str = fs::read_to_string(&config.dan_conf_path)
-            .await
-            .context("Read DAN config from file")?;
-        let dan_config: DanConfig =
-            serde_json::from_str(&json_str).context("Invalid DAN config")?;
+        let dan_config = DanConfig::load(&config.dan_conf_path).await?;
         info!(sl!(), "Dan config is loaded = {:?}", dan_config);
 
-        let (connection, handle, _) = rtnetlink::new_connection().context("New connection")?;
+        let (connection, handle, _) = {
+            // The netlink socket retains its creation namespace. Restore the
+            // caller's namespace before polling any async operation.
+            let _netns_guard = dan_config
+                .netns
+                .as_deref()
+                .map(NetnsGuard::new)
+                .transpose()
+                .context("DAN discovery netns")?;
+            rtnetlink::new_connection().context("New connection")?
+        };
         let thread_handler = tokio::spawn(connection);
         defer!({
             thread_handler.abort();
@@ -132,19 +139,18 @@ impl DanInner {
 impl Network for Dan {
     async fn setup(&self) -> Result<()> {
         let inner = self.inner.read().await;
-        let _netns_guard;
-        if let Some(netns) = inner.netns.as_ref() {
-            _netns_guard = NetnsGuard::new(netns).context("New netns guard")?;
-        }
-        for e in inner.entity_list.iter() {
-            if let Some(device_path) = e.endpoint.attach().await.context("Attach")? {
-                e.network_info
-                    .set_device_path(device_path)
-                    .await
-                    .context("set device path")?;
+        in_netns(inner.netns.as_deref(), async {
+            for e in inner.entity_list.iter() {
+                if let Some(device_path) = e.endpoint.attach().await.context("Attach")? {
+                    e.network_info
+                        .set_device_path(device_path)
+                        .await
+                        .context("set device path")?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     async fn interfaces(&self) -> Result<Vec<agent::Interface>> {
@@ -193,30 +199,46 @@ impl Network for Dan {
         if detached.len() == inner.entity_list.len() {
             return Ok(());
         }
-        let _netns_guard;
-        if let Some(netns) = inner.netns.as_ref() {
-            _netns_guard = NetnsGuard::new(netns).context("New netns guard")?;
-        }
-        let mut errors = Vec::new();
-        for (index, e) in inner.entity_list.iter().enumerate() {
-            if detached.contains(&index) {
-                continue;
-            }
-            match e.endpoint.detach(h).await {
-                Ok(()) => {
-                    detached.insert(index);
+        in_netns(inner.netns.as_deref(), async {
+            let mut errors = Vec::new();
+            for (index, e) in inner.entity_list.iter().enumerate() {
+                if detached.contains(&index) {
+                    continue;
                 }
-                Err(e) => errors.push(e),
+                match e.endpoint.detach(h).await {
+                    Ok(()) => {
+                        detached.insert(index);
+                    }
+                    Err(e) => errors.push(e),
+                }
             }
-        }
-        if !errors.is_empty() {
-            for error in &errors {
-                warn!(sl!(), "failed to detach DAN endpoint: {error:#}");
+            if !errors.is_empty() {
+                for error in &errors {
+                    warn!(sl!(), "failed to detach DAN endpoint: {error:#}");
+                }
+                return Err(anyhow!("{} DAN endpoint(s) failed to detach", errors.len()));
             }
-            return Err(anyhow!("{} DAN endpoint(s) failed to detach", errors.len()));
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
     }
+}
+
+async fn in_netns<T>(netns: Option<&str>, operation: impl Future<Output = Result<T>>) -> Result<T> {
+    let Some(netns) = netns.filter(|path| !path.is_empty()) else {
+        return operation.await;
+    };
+    let mut operation = std::pin::pin!(operation);
+    std::future::poll_fn(|context| {
+        let _guard = match NetnsGuard::new(netns).context("DAN endpoint netns") {
+            Ok(guard) => guard,
+            Err(error) => return std::task::Poll::Ready(Err(error)),
+        };
+        // setns is thread-local. Restore it before yielding so a subsequent
+        // poll can safely run on either this thread or another executor worker.
+        operation.as_mut().poll(context)
+    })
+    .await
 }
 
 /// Directly attachable network config
@@ -233,6 +255,20 @@ pub struct DanNetworkConfig {
 pub struct DanConfig {
     netns: Option<String>,
     devices: Vec<DanDevice>,
+}
+
+impl DanConfig {
+    async fn load(path: &Path) -> Result<Self> {
+        let json = fs::read_to_string(path)
+            .await
+            .context("Read DAN config from file")?;
+        serde_json::from_str(&json).context("Invalid DAN config")
+    }
+}
+
+/// Select the namespace in which the VMM must open DAN devices.
+pub async fn load_dan_netns(path: &Path) -> Result<Option<String>> {
+    Ok(DanConfig::load(path).await?.netns)
 }
 
 /// Directly attachable network device
@@ -395,6 +431,26 @@ pub fn dan_config_path(config: &TomlConfig, sandbox_id: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use crate::network::dan::{ARPNeighbor, DanDevice, Device, Interface, NetworkInfo, Route};
+
+    #[tokio::test]
+    async fn test_load_dan_netns() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for (json, expected) in [
+            (
+                r#"{"netns":"/run/netns/actor","devices":[]}"#,
+                Some("/run/netns/actor"),
+            ),
+            (r#"{"devices":[]}"#, None),
+        ] {
+            std::fs::write(file.path(), json).unwrap();
+            assert_eq!(
+                super::load_dan_netns(file.path()).await.unwrap().as_deref(),
+                expected
+            );
+        }
+        std::fs::write(file.path(), "invalid JSON").unwrap();
+        assert!(super::load_dan_netns(file.path()).await.is_err());
+    }
 
     #[test]
     fn test_dan_json() {

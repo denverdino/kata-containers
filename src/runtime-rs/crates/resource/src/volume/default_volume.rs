@@ -28,6 +28,16 @@ impl DefaultVolume {
 
 #[async_trait]
 impl Volume for DefaultVolume {
+    fn snapshot_mount(&self) -> Result<Option<crate::snapshot::SnapshotMount>> {
+        anyhow::ensure!(
+            matches!(
+                self.mount.typ().as_deref(),
+                Some("proc" | "sysfs" | "tmpfs" | "devpts" | "mqueue" | "cgroup" | "cgroup2")
+            ),
+            "unqualified guest mount type in snapshot profile"
+        );
+        Ok(None)
+    }
     fn get_volume_mount(&self) -> anyhow::Result<Vec<oci::Mount>> {
         Ok(vec![self.mount.clone()])
     }

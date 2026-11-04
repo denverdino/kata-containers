@@ -15,6 +15,7 @@ pub mod health_check;
 pub mod oom;
 pub mod sandbox;
 pub mod sandbox_persist;
+mod snapshot;
 pub mod vmm_process;
 
 use std::path::Path;
@@ -175,6 +176,17 @@ impl RuntimeHandler for VirtContainer {
         );
         let pid = std::process::id();
 
+        let snapshot_profile = !factory.enable_template
+            && hypervisor.snapshot_control().is_some()
+            && resource::snapshot::TaskResourceDeclarations::parse(Some(
+                &sandbox_config.annotations,
+            ))?
+            .is_some_and(|declarations| {
+                declarations
+                    .resources
+                    .iter()
+                    .any(|resource| resource.destination == "/")
+            });
         let sandbox = sandbox::VirtSandbox::new(
             sid,
             msg_sender,
@@ -193,10 +205,21 @@ impl RuntimeHandler for VirtContainer {
             hypervisor,
             resource_manager,
             sandbox.oom_notifier(),
+            sandbox.restore_pending(),
         );
+        let sandbox = Arc::new(sandbox);
+        let container_manager = Arc::new(container_manager);
+        let checkpoint_restore = snapshot_profile.then(|| common::CheckpointRestoreRuntime {
+            sandbox: Arc::new(snapshot::memory::KataSnapshot::new(
+                sandbox.clone(),
+                container_manager.clone(),
+            )),
+            container_manager: container_manager.clone(),
+        });
         Ok(RuntimeInstance {
-            sandbox: Arc::new(sandbox),
-            container_manager: Arc::new(container_manager),
+            checkpoint_restore,
+            sandbox,
+            container_manager,
         })
     }
 

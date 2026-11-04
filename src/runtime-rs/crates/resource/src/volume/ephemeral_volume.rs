@@ -85,6 +85,9 @@ impl EphemeralVolume {
 
 #[async_trait]
 impl Volume for EphemeralVolume {
+    fn snapshot_mount(&self) -> Result<Option<crate::snapshot::SnapshotMount>> {
+        Ok(None)
+    }
     fn get_volume_mount(&self) -> anyhow::Result<Vec<oci::Mount>> {
         Ok(vec![self.mount.clone()])
     }

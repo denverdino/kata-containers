@@ -43,6 +43,11 @@ pub trait Manager {
         Err(anyhow!("not supported!"))
     }
 
+    /// Read completion, rather than the freezer's requested target.
+    fn freezer_state(&self) -> Result<FreezerState> {
+        Err(anyhow!("freezer completion is not supported"))
+    }
+
     fn destroy(&self) -> Result<()> {
         Err(anyhow!("not supported!"))
     }

@@ -173,6 +173,14 @@ pub(crate) fn arm_device_capture(
                     .arm_capture(generation)
                     .map_err(|_| VirtioError::InvalidInput);
             }
+            #[cfg(feature = "virtio-rng")]
+            if let Some(rng) =
+                inner.downcast_mut::<dbs_virtio_devices::rng::Rng<GuestAddressSpaceImpl>>()
+            {
+                return rng
+                    .arm_capture(generation)
+                    .map_err(|_| VirtioError::InvalidInput);
+            }
             return Err(VirtioError::InvalidInput);
         };
     result.map_err(|_| VirtioError::InvalidInput)

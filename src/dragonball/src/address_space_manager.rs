@@ -1473,6 +1473,126 @@ impl AddressSpaceMgr {
         Ok(GuestMemoryState { regions })
     }
 
+    /// Export cumulative dirty pages against the immutable loaded base.
+    #[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]
+    pub(crate) fn save_held_memory_delta(
+        &mut self,
+        vmfd: &VmFd,
+        generation: u64,
+        file: &File,
+        deadline: std::time::Instant,
+    ) -> Result<(GuestMemoryState, crate::snapshot::memory::MemoryDelta)> {
+        use crate::snapshot::capture::check_deadline;
+        use crate::snapshot::memory::{MemoryDataRange, MemoryDelta};
+        use std::os::unix::fs::FileExt;
+        if !self.memory_file_offsets_valid {
+            return Err(AddressManagerError::InvalidOperation);
+        }
+        let started = std::time::Instant::now();
+        // Merge KVM and software history before modifying output. Neither an
+        // export nor its failure clears the activation's cumulative dirty map.
+        let map = self.frozen_memory_map(vmfd, generation, false, deadline)?;
+        let memory = self
+            .vm_memory()
+            .ok_or(AddressManagerError::GuestMemoryNotInitialized)?;
+        let mut delta = MemoryDelta::default();
+        let mut regions = Vec::new();
+        let mut buffer = vec![0u8; 1024 * 1024];
+        let mut writeback_from = 0u64;
+        let mut writeback_supported = true;
+        check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
+        file.set_len(0).map_err(AddressManagerError::SnapshotFile)?;
+        for region in &map.regions {
+            regions.push(GuestMemoryRegionState {
+                guest_addr: region.guest_base,
+                size: region.length,
+                file_offset: region.image_offset,
+            });
+            for changed in &map.changed_ranges {
+                let mut offset = changed.image_offset.max(region.image_offset);
+                let end = (changed.image_offset + changed.length)
+                    .min(region.image_offset + region.length);
+                while offset < end {
+                    check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
+                    let length = (end - offset).min(buffer.len() as u64) as usize;
+                    let bytes = &mut buffer[..length];
+                    memory
+                        .read_slice(
+                            bytes,
+                            GuestAddress(region.guest_base + offset - region.image_offset),
+                        )
+                        .map_err(|error| {
+                            AddressManagerError::AccessGuestMemory(region.guest_base, error)
+                        })?;
+                    let mut run = None;
+                    for (index, page) in bytes.chunks_exact(4096).enumerate() {
+                        if page.iter().any(|byte| *byte != 0) {
+                            run.get_or_insert(index * 4096);
+                        } else {
+                            if let Some(first) = run.take() {
+                                let data = &bytes[first..index * 4096];
+                                file.write_all_at(data, delta.data_bytes)
+                                    .map_err(AddressManagerError::SnapshotFile)?;
+                                delta.push_data(MemoryDataRange {
+                                    image_offset: offset + first as u64,
+                                    file_offset: delta.data_bytes,
+                                    length: data.len() as u64,
+                                });
+                            }
+                            crate::memory_tracking::push_page(
+                                &mut delta.zero_ranges,
+                                offset + (index * 4096) as u64,
+                            );
+                        }
+                    }
+                    if let Some(first) = run {
+                        let data = &bytes[first..];
+                        file.write_all_at(data, delta.data_bytes)
+                            .map_err(AddressManagerError::SnapshotFile)?;
+                        delta.push_data(MemoryDataRange {
+                            image_offset: offset + first as u64,
+                            file_offset: delta.data_bytes,
+                            length: data.len() as u64,
+                        });
+                    }
+                    if writeback_supported && delta.data_bytes - writeback_from >= 4 * 1024 * 1024 {
+                        // Queue compact DATA while subsequent dirty pages are read;
+                        // the VM exporter still fsyncs both files before success.
+                        let result = unsafe {
+                            libc::sync_file_range(
+                                file.as_raw_fd(),
+                                writeback_from as i64,
+                                (delta.data_bytes - writeback_from) as i64,
+                                libc::SYNC_FILE_RANGE_WRITE,
+                            )
+                        };
+                        if result != 0 {
+                            let error = std::io::Error::last_os_error();
+                            match error.raw_os_error() {
+                                Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL) => {
+                                    writeback_supported = false
+                                }
+                                _ => return Err(AddressManagerError::SnapshotFile(error)),
+                            }
+                        }
+                        writeback_from = delta.data_bytes;
+                    }
+                    offset += length as u64;
+                }
+            }
+        }
+        check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
+        info!(
+            "Held RAM delta: generation={} data_bytes={} data_ranges={} zero_ranges={} total_us={}",
+            generation,
+            delta.data_bytes,
+            delta.data_ranges.len(),
+            delta.zero_ranges.len(),
+            started.elapsed().as_micros()
+        );
+        Ok((GuestMemoryState { regions }, delta))
+    }
+
     /// Get NUMA node information from the address space manager.
     pub fn get_numa_nodes(&self) -> &BTreeMap<u32, NumaNode> {
         &self.numa_nodes

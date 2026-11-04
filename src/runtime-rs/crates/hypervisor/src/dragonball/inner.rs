@@ -6,9 +6,8 @@
 
 use super::vmm_instance::VmmInstance;
 use crate::{
-    device::DeviceType, firecracker::sl, hypervisor_persist::HypervisorState,
-    kernel_param::KernelParams, MemoryConfig, VmmState, DEV_HUGEPAGES, HUGETLBFS, HUGE_SHMEM,
-    HYPERVISOR_DRAGONBALL, SHMEM,
+    device::DeviceType, hypervisor_persist::HypervisorState, kernel_param::KernelParams,
+    MemoryConfig, VmmState, DEV_HUGEPAGES, HUGETLBFS, HUGE_SHMEM, HYPERVISOR_DRAGONBALL, SHMEM,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -93,6 +92,10 @@ pub struct DragonballInner {
     /// the balloon size
     pub(crate) balloon_size: u32,
 
+    /// Immutable loaded base; ordinary capture never advances this reference.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) snapshot_parent: Option<std::sync::Arc<super::memory::MemoryParent>>,
+
     /// guest-side fd passthrough io listener port, used to initialize
     /// connections for io
     pub(crate) passfd_listener_port: Option<u32>,
@@ -126,10 +129,12 @@ impl DragonballInner {
             mem_hotplug_size_mb: 0,
             balloon_size: 0,
             passfd_listener_port: None,
+            #[cfg(target_arch = "x86_64")]
+            snapshot_parent: None,
         }
     }
 
-    pub(crate) async fn try_insert_balloon_f_reporting(&mut self) {
+    pub(crate) fn insert_balloon_f_reporting(&mut self) -> Result<()> {
         let balloon_config = BalloonDeviceConfigInfo {
             balloon_id: BALLOON_DEVICE_ID.to_owned(),
             size_mib: 0,
@@ -138,9 +143,9 @@ impl DragonballInner {
             f_deflate_on_oom: false,
             f_reporting: true,
         };
-        if let Err(e) = self.vmm_instance.insert_balloon_device(balloon_config) {
-            error!(sl(), "failed to insert f_reporting balloon device: {:?}", e);
-        }
+        self.vmm_instance
+            .insert_balloon_device(balloon_config)
+            .context("insert free-page reporting balloon")
     }
 
     pub(crate) async fn cold_start_vm(&mut self, timeout: i32) -> Result<()> {
@@ -148,6 +153,22 @@ impl DragonballInner {
 
         self.set_vm_base_config().context("set vm base config")?;
         self.configure_boot_source()?;
+        self.configure_devices().await?;
+
+        // start vmm and wait ready
+        self.start_vmm_instance().context("start vmm instance")?;
+        self.wait_vmm_ready(timeout).context("wait vmm")?;
+
+        Ok(())
+    }
+
+    pub(crate) async fn configure_devices(&mut self) -> Result<()> {
+        if self.config.device_info.reclaim_guest_freed_memory
+            && !self.config.vm_template.boot_from_template
+            && !self.config.vm_template.boot_to_be_template
+        {
+            self.insert_balloon_f_reporting()?;
+        }
 
         // insert the virtio-rng device before boot: it is cold-plug only
         let entropy_source = &self.config.machine_info.entropy_source;
@@ -182,10 +203,6 @@ impl DragonballInner {
         while let Some(dev) = self.pending_devices.pop() {
             self.add_device(dev).await.context("add_device")?;
         }
-
-        // start vmm and wait ready
-        self.start_vmm_instance().context("start vmm instance")?;
-        self.wait_vmm_ready(timeout).context("wait vmm")?;
 
         Ok(())
     }
@@ -271,7 +288,7 @@ impl DragonballInner {
             .ok();
     }
 
-    fn set_vm_base_config(&mut self) -> Result<()> {
+    pub(crate) fn set_vm_base_config(&mut self) -> Result<()> {
         let serial_path = [&self.run_dir, "console.sock"].join("/");
         let (mem_type, mem_file_path) = if self.config.memory_info.enable_hugepages {
             match self.config.memory_info.hugepage_type {
@@ -644,6 +661,8 @@ impl Persist for DragonballInner {
             mem_hotplug_size_mb: 0,
             balloon_size: 0,
             passfd_listener_port: hypervisor_state.passfd_listener_port,
+            #[cfg(target_arch = "x86_64")]
+            snapshot_parent: None,
         })
     }
 }

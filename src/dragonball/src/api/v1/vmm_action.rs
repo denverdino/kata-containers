@@ -220,6 +220,14 @@ pub enum VmmAction {
         /// Generation whose read pin is released.
         generation: u64,
     },
+    /// Validate a capture profile without pausing or changing its generation.
+    #[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]
+    PreflightCapture {
+        /// Prospective monotonic generation.
+        generation: u64,
+        /// Finite validation budget.
+        deadline: std::time::Instant,
+    },
     /// Confirm CPU and complete device holds for a new generation.
     #[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]
     BeginCapture {
@@ -562,6 +570,18 @@ impl VmmService {
                 .ok_or(VmmActionError::InvalidVMID)
                 .and_then(|vm| {
                     vm.release_held_memory_map(generation)
+                        .map(|_| VmmData::Empty)
+                        .map_err(VmmActionError::Capture)
+                }),
+            #[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]
+            VmmAction::PreflightCapture {
+                generation,
+                deadline,
+            } => vmm
+                .get_vm_mut()
+                .ok_or(VmmActionError::InvalidVMID)
+                .and_then(|vm| {
+                    vm.preflight_capture(generation, deadline)
                         .map(|_| VmmData::Empty)
                         .map_err(VmmActionError::Capture)
                 }),

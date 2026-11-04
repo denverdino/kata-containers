@@ -6,6 +6,8 @@
 // Returns a sorted list of optional features enabled at agent build time.
 pub fn get_build_features() -> Vec<String> {
     let features: Vec<&str> = vec![
+        protocols::AGENT_FEATURE_FREEZER_COMPLETION,
+        protocols::AGENT_FEATURE_FILESYSTEM_SYNC,
         #[cfg(feature = "agent-policy")]
         "agent-policy",
         #[cfg(feature = "seccomp")]

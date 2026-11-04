@@ -83,7 +83,29 @@ pub fn create_term_logger(level: slog::Level) -> (slog::Logger, slog_async::Asyn
 
 pub enum LogDestination {
     File(Box<dyn Write + Send + Sync>),
+    /// Send to journald, or JSON stderr if the journal rejects the record.
     Journal,
+}
+
+struct JournalFallback<J, D> {
+    journal: J,
+    fallback: D,
+}
+
+impl<J, D> Drain for JournalFallback<J, D>
+where
+    J: Drain<Ok = ()>,
+    D: Drain<Ok = ()>,
+{
+    type Ok = ();
+    type Err = D::Err;
+
+    fn log(&self, record: &Record, values: &OwnedKVList) -> Result<(), Self::Err> {
+        if self.journal.log(record, values).is_err() {
+            return self.fallback.log(record, values);
+        }
+        Ok(())
+    }
 }
 
 // Creates a logger which prints output as JSON
@@ -112,8 +134,7 @@ pub fn create_logger_with_destination(
     let is_journal_destination = matches!(destination, LogDestination::Journal);
 
     // The target type for boxed drain. Note that Err = slog::Never.
-    // Both `.fuse()` and `.ignore_res()` convert potential errors into a non-returning path
-    //  (panic or ignore), so they never return an Err.
+    // `.fuse()` makes a failed final output visible instead of discarding records.
     let drain: Box<dyn Drain<Ok = (), Err = slog::Never> + Send> = match destination {
         LogDestination::File(writer) => {
             // `destination` is `File`.
@@ -125,10 +146,17 @@ pub fn create_logger_with_destination(
             Box::new(json_drain)
         }
         LogDestination::Journal => {
-            // `destination` is `Journal`.
-            let journal_drain = slog_journald::JournaldDrain.ignore_res();
-
-            Box::new(journal_drain)
+            // Worker containers may not expose the host journal socket.
+            let stderr = slog_json::Json::new(io::stderr())
+                .add_default_keys()
+                .build();
+            Box::new(
+                JournalFallback {
+                    journal: slog_journald::JournaldDrain,
+                    fallback: stderr,
+                }
+                .fuse(),
+            )
         }
     };
 
@@ -607,6 +635,61 @@ mod tests {
             .get(record_key)
             .expect("failed to find record key field");
         assert_eq!(field_record_value, record_value);
+    }
+
+    #[test]
+    fn test_journal_error_writes_fallback_record() {
+        struct UnavailableJournal;
+
+        impl Drain for UnavailableJournal {
+            type Ok = ();
+            type Err = io::Error;
+
+            fn log(&self, _record: &Record, _values: &OwnedKVList) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::NotFound, "journal socket"))
+            }
+        }
+
+        let writer = NamedTempFile::new().unwrap();
+        let mut output = writer.reopen().unwrap();
+        let drain = JournalFallback {
+            journal: UnavailableJournal,
+            fallback: slog_json::Json::new(writer).add_default_keys().build(),
+        };
+        let logger = Logger::root(
+            std::sync::Mutex::new(drain).fuse(),
+            o!("SYSLOG_IDENTIFIER" => "kata"),
+        );
+        info!(logger, "restored kernel console"; "subsystem" => "dmesg");
+        let mut contents = String::new();
+        output.read_to_string(&mut contents).unwrap();
+        let record: Value = serde_json::from_str(&contents).unwrap();
+        assert_eq!(record["msg"], "restored kernel console");
+        assert_eq!(record["subsystem"], "dmesg");
+        assert_eq!(record["SYSLOG_IDENTIFIER"], "kata");
+    }
+
+    #[test]
+    fn test_available_journal_skips_fallback() {
+        let writer = NamedTempFile::new().unwrap();
+        let mut output = writer.reopen().unwrap();
+        let journal = NamedTempFile::new().unwrap();
+        let mut received = journal.reopen().unwrap();
+        let logger = Logger::root(
+            std::sync::Mutex::new(JournalFallback {
+                journal: slog_json::Json::new(journal).add_default_keys().build(),
+                fallback: slog_json::Json::new(writer).add_default_keys().build(),
+            })
+            .fuse(),
+            o!(),
+        );
+        info!(logger, "kernel console");
+        let mut contents = String::new();
+        output.read_to_string(&mut contents).unwrap();
+        assert!(contents.is_empty());
+        received.read_to_string(&mut contents).unwrap();
+        let record: Value = serde_json::from_str(&contents).unwrap();
+        assert_eq!(record["msg"], "kernel console");
     }
 
     #[test]

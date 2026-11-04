@@ -1,0 +1,74 @@
+// Copyright (c) 2026 The Kata Containers Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::{fs::File, sync::Arc, time::Instant};
+
+use anyhow::Result;
+use async_trait::async_trait;
+
+/// Native operations below the Sandbox transaction. The caller freezes tasks,
+/// owns the private artifact directory and joins storage jobs before releasing
+/// the hold. Native formats and device validation remain in each backend.
+#[async_trait]
+pub trait SnapshotHypervisor: Send + Sync {
+    async fn validate_snapshot(&self, generation: u64, deadline: Instant) -> Result<()>;
+    async fn hold_snapshot(&self, generation: u64, deadline: Instant) -> Result<()>;
+    async fn save_snapshot(
+        &self,
+        generation: u64,
+        deadline: Instant,
+        directory: Arc<File>,
+    ) -> Result<()>;
+    async fn load_snapshot(
+        &self,
+        generation: u64,
+        deadline: Instant,
+        directory: Arc<File>,
+        // Opened immutable boot image admitted against the captured SHA-256.
+        image: Arc<File>,
+    ) -> Result<()>;
+    async fn resume_snapshot(&self, generation: u64, deadline: Instant) -> Result<()>;
+    async fn release_snapshot(&self, deadline: Instant) -> Result<()>;
+    async fn finalize_snapshot_restore(&self, deadline: Instant) -> Result<bool>;
+}
+
+/// Open a single native artifact. Only immutable RAM layers may have additional
+/// links; writable outputs and backend metadata retain single-link ownership.
+pub fn open_native_file(directory: &File, name: &str) -> Result<File> {
+    use std::os::unix::{
+        fs::MetadataExt,
+        io::{AsRawFd, FromRawFd},
+    };
+    anyhow::ensure!(
+        !name.is_empty() && name != "." && name != ".." && !name.contains('/'),
+        "invalid native artifact component"
+    );
+    let component = std::ffi::CString::new(name)?;
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            component.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    anyhow::ensure!(
+        fd >= 0,
+        "open native artifact: {}",
+        std::io::Error::last_os_error()
+    );
+    let file = unsafe { File::from_raw_fd(fd) };
+    let m = file.metadata()?;
+    let inherited = name == "memory.bin"
+        || name
+            .strip_prefix("memory-parent-")
+            .and_then(|name| name.strip_suffix(".bin"))
+            .is_some_and(|index| !index.is_empty() && index.bytes().all(|v| v.is_ascii_digit()));
+    anyhow::ensure!(
+        m.is_file()
+            && m.uid() == unsafe { libc::geteuid() }
+            && m.mode() & 0o022 == 0
+            && (m.nlink() == 1 || (inherited && m.mode() & 0o222 == 0)),
+        "native artifact is not privately controlled"
+    );
+    Ok(file)
+}

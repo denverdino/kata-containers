@@ -10,6 +10,7 @@ extern crate slog;
 logging::logger_with_subsystem!(sl, "agent");
 
 pub mod kata;
+pub use protocols::{AGENT_FEATURE_FILESYSTEM_SYNC, AGENT_FEATURE_FREEZER_COMPLETION};
 mod log_forwarder;
 mod sock;
 pub mod types;
@@ -56,6 +57,12 @@ pub trait HealthService: Send + Sync {
 
 #[async_trait]
 pub trait Agent: AgentManager + HealthService + Send + Sync {
+    async fn verify_container_frozen(
+        &self,
+        req: ContainerID,
+        deadline: tokio::time::Instant,
+    ) -> Result<Empty>;
+    async fn sync_filesystem(&self, deadline: tokio::time::Instant) -> Result<Empty>;
     // sandbox
     async fn create_sandbox(&self, req: CreateSandboxRequest) -> Result<Empty>;
     async fn destroy_sandbox(&self, req: Empty) -> Result<Empty>;
@@ -75,6 +82,13 @@ pub trait Agent: AgentManager + HealthService + Send + Sync {
     async fn pause_container(&self, req: ContainerID) -> Result<Empty>;
     async fn remove_container(&self, req: RemoveContainerRequest) -> Result<Empty>;
     async fn resume_container(&self, req: ContainerID) -> Result<Empty>;
+    /// Freeze or thaw a workload within a caller-owned checkpoint budget.
+    async fn freeze_container(
+        &self,
+        req: ContainerID,
+        frozen: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<Empty>;
     async fn start_container(&self, req: ContainerID) -> Result<Empty>;
     async fn stats_container(&self, req: ContainerID) -> Result<StatsContainerResponse>;
     async fn update_container(&self, req: UpdateContainerRequest) -> Result<Empty>;

@@ -46,6 +46,7 @@ pub struct Container {
     pid: u32,
     pub container_id: ContainerID,
     config: ContainerConfig,
+    snapshot_resources: Option<resource::snapshot::TaskResourceDeclarations>,
     spec: oci::Spec,
     inner: Arc<RwLock<ContainerInner>>,
     agent: Arc<dyn Agent>,
@@ -76,6 +77,8 @@ impl Container {
         resource_manager: Arc<ResourceManager>,
         passfd_listener_addr: Option<(String, u32)>,
     ) -> Result<Self> {
+        let snapshot_resources =
+            resource::snapshot::TaskResourceDeclarations::parse(spec.annotations().as_ref())?;
         let container_id = ContainerID::new(&config.container_id).context("new container id")?;
         let logger = sl!().new(o!("container_id" => config.container_id.clone()));
         let process = ContainerProcess::new(&config.container_id, "")?;
@@ -97,6 +100,7 @@ impl Container {
             pid,
             container_id,
             config,
+            snapshot_resources,
             spec,
             inner: Arc::new(RwLock::new(ContainerInner::new(
                 agent.clone(),
@@ -111,7 +115,15 @@ impl Container {
         })
     }
 
-    pub async fn create(&self, mut spec: oci::Spec) -> Result<()> {
+    pub async fn create(&self, spec: oci::Spec) -> Result<()> {
+        self.create_inner(spec, false).await
+    }
+
+    pub(super) async fn create_prepared(&self, spec: oci::Spec) -> Result<()> {
+        self.create_inner(spec, true).await
+    }
+
+    async fn create_inner(&self, mut spec: oci::Spec, prepared: bool) -> Result<()> {
         // process oci spec
         let mut inner = self.inner.write().await;
         let toml_config = self.resource_manager.config().await;
@@ -150,18 +162,28 @@ impl Container {
             None => return Err(anyhow!("spec miss root field")),
         };
 
-        // handler rootfs
-        let rootfs = self
-            .resource_manager
-            .handler_rootfs(
-                &config.container_id,
-                root,
-                &config.bundle,
-                &config.rootfs_mounts,
-                &updated_annotations,
-            )
-            .await
-            .context("handler rootfs")?;
+        let rootfs = if prepared {
+            anyhow::ensure!(
+                inner.rootfs.len() == 1,
+                "cold task host rootfs is not prepared"
+            );
+            inner.rootfs[0].clone()
+        } else {
+            let rootfs = self
+                .resource_manager
+                .handler_rootfs(
+                    &config.container_id,
+                    root,
+                    &config.bundle,
+                    &config.rootfs_mounts,
+                    &updated_annotations,
+                    None,
+                )
+                .await
+                .context("handler rootfs")?;
+            inner.rootfs.push(rootfs.clone());
+            rootfs
+        };
 
         // update rootfs
         root.set_path(
@@ -176,14 +198,17 @@ impl Container {
         if let Some(mut storage_list) = rootfs.get_storage().await {
             storages.append(&mut storage_list);
         }
-        inner.rootfs.push(rootfs);
-
-        // handler volumes
-        let volumes = self
-            .resource_manager
-            .handler_volumes(&config.container_id, &spec)
-            .await
-            .context("handler volumes")?;
+        let volumes = if prepared {
+            inner.volumes.clone()
+        } else {
+            let volumes = self
+                .resource_manager
+                .handler_volumes(&config.container_id, &spec)
+                .await
+                .context("handler volumes")?;
+            inner.volumes.extend(volumes.iter().cloned());
+            volumes
+        };
         let mut oci_mounts = vec![];
         for v in volumes {
             let mut volume_mounts = v.get_volume_mount().context("get volume mount")?;
@@ -195,7 +220,6 @@ impl Container {
             if !s.is_empty() {
                 storages.append(&mut s);
             }
-            inner.volumes.push(v);
         }
         spec.set_mounts(Some(oci_mounts));
 
@@ -706,6 +730,312 @@ impl Container {
         inner.set_state(ProcessStatus::Paused).await;
 
         Ok(())
+    }
+
+    pub(super) async fn checkpoint_profile(
+        &self,
+        recovering: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<String>> {
+        let inner = tokio::time::timeout_at(deadline, self.inner.read())
+            .await
+            .map_err(|_| {
+                Error::SandboxOperationDeadline("reading task checkpoint profile".into())
+            })?;
+        inner.checkpoint_profile(recovering).await
+    }
+
+    pub(super) async fn save_memory_task(
+        &self,
+        key: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<crate::snapshot::memory::SavedTask> {
+        resource::snapshot::immutable_rootfs_digest(self.spec.annotations().as_ref())?;
+        self.checkpoint_profile(false, deadline).await?;
+        anyhow::ensure!(
+            self.config.rootfs_mounts.is_empty() && !self.config.terminal,
+            "MEMORY requires the managed noninteractive rootfs profile"
+        );
+        let root = self.spec.root().as_ref().context("missing task rootfs")?;
+        let lower = if root.path().is_absolute() {
+            root.path().clone()
+        } else {
+            std::path::Path::new(&self.config.bundle).join(root.path())
+        };
+        let lower = resource::snapshot::SnapshotSource::open(&lower, true)?;
+        use std::os::unix::fs::MetadataExt;
+        let metadata = lower.handle.metadata()?;
+        let inner = tokio::time::timeout_at(deadline, self.inner.read()).await?;
+        let mut immutable_mounts = Vec::new();
+        let declarations = self
+            .snapshot_resources
+            .as_ref()
+            .context("missing snapshot resources")?;
+        for volume in &inner.volumes {
+            if let Some(mount) = volume.snapshot_mount()? {
+                if declarations.resources.iter().any(|resource| {
+                    std::path::Path::new(&resource.destination) == mount.destination
+                        && resource.policy == resource::snapshot::ResourcePolicy::Immutable
+                }) {
+                    let metadata = mount.source.handle.metadata()?;
+                    immutable_mounts.push(crate::snapshot::memory::SavedImmutableMount {
+                        destination: mount.destination,
+                        path: mount.source.path,
+                        device: metadata.dev(),
+                        inode: metadata.ino(),
+                    });
+                }
+            }
+        }
+        Ok(crate::snapshot::memory::SavedTask {
+            checkpoint_key: key.into(),
+            task_id: self.config.container_id.clone(),
+            bundle: self.config.bundle.clone(),
+            spec: self.spec.clone(),
+            lower_path: lower.path,
+            lower_device: metadata.dev(),
+            lower_inode: metadata.ino(),
+            immutable_mounts,
+            guest_rootfs: inner.rootfs[0].get_guest_rootfs_path().await?,
+            guest_mounts: inner
+                .volumes
+                .iter()
+                .map(|volume| volume.get_volume_mount())
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect(),
+        })
+    }
+
+    pub(super) async fn prepare_memory_rootfs(
+        &self,
+        saved: &crate::snapshot::memory::SavedTask,
+        restore: resource::rootfs::RootfsRestore,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let (path, mounts) = self
+            .prepare_snapshot_resources(Some(restore), deadline)
+            .await?;
+        anyhow::ensure!(
+            path == saved.guest_rootfs,
+            "restored guest rootfs path changed"
+        );
+        anyhow::ensure!(
+            mounts == saved.guest_mounts,
+            "restored guest volume paths changed"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn prepare_cold_resources(
+        &self,
+        restore: Option<resource::rootfs::RootfsRestore>,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        self.prepare_snapshot_resources(restore, deadline).await?;
+        Ok(())
+    }
+
+    async fn prepare_snapshot_resources(
+        &self,
+        restore: Option<resource::rootfs::RootfsRestore>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(String, Vec<oci::Mount>)> {
+        let mut inner = tokio::time::timeout_at(deadline, self.inner.write()).await?;
+        anyhow::ensure!(
+            inner.rootfs.is_empty() && inner.volumes.is_empty(),
+            "restore task already has host resources"
+        );
+        let root = self
+            .spec
+            .root()
+            .as_ref()
+            .context("missing restore rootfs")?;
+        let annotations = self.spec.annotations().clone().unwrap_or_default();
+        let rootfs = self
+            .resource_manager
+            .handler_rootfs(
+                &self.config.container_id,
+                root,
+                &self.config.bundle,
+                &[],
+                &annotations,
+                restore,
+            )
+            .await?;
+        let path = rootfs.get_guest_rootfs_path().await?;
+        // ResourceManager retains cleanup ownership even when later binding fails.
+        inner.rootfs.push(rootfs);
+        let volumes = self
+            .resource_manager
+            .handler_volumes(&self.config.container_id, &self.spec)
+            .await?;
+        let mounts = volumes
+            .iter()
+            .map(|volume| volume.get_volume_mount())
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        inner.volumes.extend(volumes);
+        Ok((path, mounts))
+    }
+
+    pub(super) async fn adopt_memory_task(
+        &mut self,
+        pid: u32,
+        containers: Arc<RwLock<HashMap<String, Container>>>,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let mut inner = tokio::time::timeout_at(deadline, self.inner.write()).await?;
+        anyhow::ensure!(
+            inner.init_process.get_status().await == ProcessStatus::Created
+                && inner.rootfs.len() == 1,
+            "task adoption requires prepared host resources"
+        );
+        self.agent
+            .verify_container_frozen(self.container_id.clone().into(), deadline)
+            .await?;
+        self.pid = pid;
+        inner.init_process.pid = pid;
+        inner.set_state(ProcessStatus::Paused).await;
+        let process = inner.init_process.process.clone();
+        let io = inner.new_container_io(&process).await?;
+        inner
+            .init_process
+            .start_io_and_wait(containers, self.agent.clone(), io)
+            .await?;
+        Ok(())
+    }
+
+    pub(super) fn validate_snapshot_policies(
+        &self,
+        plan: &common::snapshot::operation::StoragePlan,
+    ) -> Result<()> {
+        use common::snapshot::operation::StoragePolicy;
+        use resource::snapshot::ResourcePolicy;
+        let declarations = self
+            .snapshot_resources
+            .as_ref()
+            .context("missing snapshot resource declarations")?;
+        for declaration in &declarations.resources {
+            let resource = plan
+                .resources
+                .iter()
+                .find(|resource| resource.id == declaration.id)
+                .context("storage plan omits task resource")?;
+            let policy = match declaration.policy {
+                ResourcePolicy::Private => StoragePolicy::Private,
+                ResourcePolicy::Immutable => StoragePolicy::Immutable,
+                ResourcePolicy::ExternalLive => StoragePolicy::ExternalLive,
+                ResourcePolicy::Regenerated => StoragePolicy::Regenerated,
+            };
+            anyhow::ensure!(
+                policy == resource.policy,
+                "snapshot resource policy changed after registration"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) async fn verify_cold_task(&self, deadline: tokio::time::Instant) -> Result<()> {
+        let inner = tokio::time::timeout_at(deadline, self.inner.read()).await?;
+        anyhow::ensure!(
+            inner.init_process.get_status().await == ProcessStatus::Created
+                && inner.rootfs.len() == 1,
+            "cold restore task left its start barrier"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn checkpoint_storage(
+        &self,
+        activation_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<resource::snapshot::SnapshotResourceBinding>> {
+        use resource::snapshot::{SnapshotMount, SnapshotResourceBinding};
+        let declarations = self.snapshot_resources.as_ref().ok_or_else(|| {
+            Error::SandboxOperationPrecondition(
+                "task has no registered snapshot resource identities".into(),
+            )
+        })?;
+        if declarations.activation_id != activation_id {
+            return Err(Error::SandboxOperationPrecondition(
+                "task resource activation differs from storage plan".into(),
+            )
+            .into());
+        }
+        let inner = tokio::time::timeout_at(deadline, self.inner.read())
+            .await
+            .map_err(|_| {
+                Error::SandboxOperationDeadline("reading registered snapshot resources".into())
+            })?;
+        anyhow::ensure!(
+            inner.rootfs.len() == 1,
+            "task requires exactly one registered rootfs"
+        );
+        let mut mounts = HashMap::new();
+        mounts.insert(
+            std::path::PathBuf::from("/"),
+            inner.rootfs[0].snapshot_source().await?,
+        );
+        for volume in &inner.volumes {
+            if let Some(mount) = volume.snapshot_mount()? {
+                anyhow::ensure!(
+                    mounts.insert(mount.destination, mount.source).is_none(),
+                    "ambiguous registered volume destination"
+                );
+            }
+        }
+        let mut bindings = Vec::with_capacity(declarations.resources.len());
+        for declaration in &declarations.resources {
+            let destination = std::path::PathBuf::from(&declaration.destination);
+            let source = mounts
+                .remove(&destination)
+                .context("declared resource is not a registered host mount")?;
+            bindings.push(SnapshotResourceBinding {
+                id: declaration.id.clone(),
+                mount: SnapshotMount {
+                    destination,
+                    source,
+                },
+            });
+        }
+        anyhow::ensure!(
+            mounts.is_empty(),
+            "snapshot declaration omits a registered host mount"
+        );
+        Ok(bindings)
+    }
+
+    pub(super) async fn checkpoint_freeze(
+        &self,
+        frozen: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let mut inner = tokio::time::timeout_at(deadline, self.inner.write())
+            .await
+            .map_err(|_| Error::SandboxOperationDeadline("waiting for task freezer".into()))?;
+        inner.checkpoint_freeze(frozen, deadline).await
+    }
+
+    pub(super) async fn checkpoint_event_guard(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        let gate = {
+            let inner = tokio::time::timeout_at(deadline, self.inner.read()).await?;
+            inner.init_process.exit_gate.clone()
+        };
+        tokio::time::timeout_at(deadline, gate.write_owned())
+            .await
+            .context("waiting for task exit publisher")
+    }
+
+    pub(super) async fn retire_checkpoint(&self, deadline: tokio::time::Instant) -> Result<()> {
+        let inner = tokio::time::timeout_at(deadline, self.inner.read()).await?;
+        inner.init_process.retire_snapshot(deadline).await
     }
 
     pub async fn resume(&self) -> Result<()> {

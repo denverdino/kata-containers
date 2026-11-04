@@ -34,6 +34,8 @@ use crate::oom::CrioOomNotifier;
 
 use super::{logger_with_process, Container};
 
+mod checkpoint;
+
 pub struct VirtContainerManager {
     sid: String,
     pid: u32,
@@ -42,7 +44,11 @@ pub struct VirtContainerManager {
     agent: Arc<dyn Agent>,
     hypervisor: Arc<dyn Hypervisor>,
     vmm_master_tid: OnceCell<u32>,
+    checkpoint_agent_verified: OnceCell<checkpoint::AgentSnapshotFeatures>,
     oom_notifier: Arc<CrioOomNotifier>,
+    restore_pending: Arc<std::sync::atomic::AtomicBool>,
+    checkpoint: tokio::sync::Mutex<checkpoint::CheckpointTasks>,
+    create: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for VirtContainerManager {
@@ -69,6 +75,7 @@ impl VirtContainerManager {
         hypervisor: Arc<dyn Hypervisor>,
         resource_manager: Arc<ResourceManager>,
         oom_notifier: Arc<CrioOomNotifier>,
+        restore_pending: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         Self {
             sid: sid.to_string(),
@@ -78,7 +85,11 @@ impl VirtContainerManager {
             agent,
             hypervisor,
             vmm_master_tid: OnceCell::new(),
+            checkpoint_agent_verified: OnceCell::new(),
             oom_notifier,
+            restore_pending,
+            checkpoint: Default::default(),
+            create: Default::default(),
         }
     }
 
@@ -95,6 +106,22 @@ impl ContainerManager for VirtContainerManager {
     #[instrument]
     async fn create_container(&self, config: ContainerConfig, spec: oci::Spec) -> Result<PID> {
         let vmm_master_tid = self.get_vmm_master_tid().await?;
+        // Hooks may query Task.State on this shim. Serialize creators without
+        // holding the inventory write lock across external hooks.
+        let _create = self.create.lock().await;
+        if self
+            .containers
+            .read()
+            .await
+            .contains_key(&config.container_id)
+        {
+            use containerd_shim_protos::ttrpc;
+            return Err(ttrpc::Error::RpcStatus(ttrpc::get_status(
+                ttrpc::Code::ALREADY_EXISTS,
+                format!("task {} already exists", config.container_id),
+            ))
+            .into());
+        }
 
         let mut container = Container::new(
             vmm_master_tid,
@@ -136,7 +163,6 @@ impl ContainerManager for VirtContainerManager {
             .track(&config.container_id, &config.bundle, &spec)
             .await;
 
-        let mut containers = self.containers.write().await;
         if let Err(e) = container.create(spec).await {
             if let Err(inner_e) = container.cleanup().await {
                 warn!(sl!(), "failed to cleanup container {:?}", inner_e);
@@ -146,7 +172,10 @@ impl ContainerManager for VirtContainerManager {
             return Err(e);
         }
 
-        containers.insert(container.container_id.to_string(), container);
+        self.containers
+            .write()
+            .await
+            .insert(container.container_id.to_string(), container);
         Ok(PID {
             pid: vmm_master_tid,
         })
@@ -338,18 +367,28 @@ impl ContainerManager for VirtContainerManager {
         let c = containers
             .get(container_id)
             .ok_or_else(|| Error::ContainerNotFound(container_id.clone()))?;
-        let (watcher, status) = c.wait_process(process).await.context("wait")?;
+        let (watcher, status, retired) = c.wait_process(process).await.context("wait")?;
         drop(containers);
 
         match watcher {
             Some(mut watcher) => {
                 info!(logger, "begin wait exit");
-                while watcher.changed().await.is_ok() {}
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = retired.cancelled() => std::future::pending::<()>().await,
+                        result = watcher.changed() => if result.is_err() { break; },
+                    }
+                }
                 info!(logger, "end wait exited");
             }
             None => {
                 warn!(logger, "failed to find watcher for wait process");
             }
+        }
+
+        if retired.is_cancelled() {
+            std::future::pending::<()>().await;
         }
 
         let status = status.read().await;

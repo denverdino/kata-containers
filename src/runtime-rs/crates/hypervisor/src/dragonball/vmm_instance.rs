@@ -8,9 +8,12 @@ use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
     os::unix::io::IntoRawFd,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock, TryLockError,
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -54,6 +57,20 @@ pub struct VmmInstance {
     seccomps: HashMap<String, BpfProgram>,
     vmm_thread: Option<thread::JoinHandle<Result<i32>>>,
     exit_notify: Option<mpsc::Sender<i32>>,
+    response_lock: Mutex<()>,
+    request_uncertain: AtomicBool,
+    release_error: Option<String>,
+    request_budget: Arc<Mutex<Option<Instant>>>,
+}
+
+pub(super) struct RequestBudget(Arc<Mutex<Option<Instant>>>);
+
+impl Drop for RequestBudget {
+    fn drop(&mut self) {
+        if let Ok(mut deadline) = self.0.lock() {
+            *deadline = None;
+        }
+    }
 }
 
 impl VmmInstance {
@@ -75,6 +92,10 @@ impl VmmInstance {
             seccomps: HashMap::new(),
             vmm_thread: None,
             exit_notify: Some(exit_notify),
+            response_lock: Mutex::new(()),
+            request_uncertain: AtomicBool::new(false),
+            release_error: None,
+            request_budget: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -111,6 +132,7 @@ impl VmmInstance {
     }
 
     pub fn run_vmm_server(&mut self, id: &str, netns: Option<String>) -> Result<()> {
+        self.ensure_unstarted()?;
         let kvm = OpenOptions::new().read(true).write(true).open(KVM_DEVICE)?;
 
         let (to_vmm, from_runtime) = unbounded();
@@ -168,6 +190,19 @@ impl VmmInstance {
                 .expect("Failed to start vmm event loop"),
         );
 
+        Ok(())
+    }
+
+    pub(super) fn ensure_unstarted(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.exit_notify.is_some()
+                && self.vmm_thread.is_none()
+                && self.to_vmm.is_none()
+                && self.from_vmm.is_none()
+                && self.release_error.is_none()
+                && !self.request_uncertain.load(Ordering::Acquire),
+            "VMM instance was already started; restore requires a fresh instance"
+        );
         Ok(())
     }
 
@@ -416,27 +451,239 @@ impl VmmInstance {
     }
 
     pub fn stop(&mut self) -> Result<()> {
-        self.handle_request(Request::Sync(VmmAction::ShutdownMicroVm))
-            .map_err(|e| {
-                warn!(sl!(), "Failed to shutdown MicroVM. {}", e);
-                e
-            })
-            .ok();
-        // vmm is not running, join thread will be hang.
-        if self.is_uninitialized() || self.vmm_thread.is_none() {
-            debug!(sl!(), "vmm-master thread is uninitialized or has exited.");
+        self.stop_until(Instant::now() + Duration::from_secs(20))
+    }
+
+    /// Confirm thread exit without discarding an in-flight request or detaching
+    /// the VMM on timeout. The Worker must terminate this shim if it cannot join.
+    pub fn stop_until(&mut self, deadline: Instant) -> Result<()> {
+        if let Some(error) = &self.release_error {
+            anyhow::bail!("VMM release was not confirmed: {error}; shim teardown required");
+        }
+        if self.vmm_thread.is_none() {
             return Ok(());
         }
-        debug!(sl!(), "join vmm-master thread exit.");
-
-        // vmm_thread must be exited, otherwise there will be other sync issues.
-        // unwrap is safe, if vmm_thread is None, impossible run to here.
-        self.vmm_thread.take().unwrap().join().ok();
-        info!(sl!(), "vmm-master thread join succeed.");
+        if self.request_uncertain.load(Ordering::Acquire) {
+            // A late reply cannot be correlated with another request. Queue
+            // shutdown behind the existing effect and rely only on thread exit.
+            if let Some(sender) = &self.to_vmm {
+                sender.send(Box::new(VmmAction::ShutdownMicroVm))?;
+                self.to_vmm_fd.write(1)?;
+            }
+        } else if let Err(error) = self.request_until(VmmAction::ShutdownMicroVm, deadline) {
+            warn!(sl!(), "shutdown reply was not confirmed: {error:#}");
+        }
+        while !self.vmm_thread.as_ref().unwrap().is_finished() {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "VMM thread exit deadline exceeded; shim teardown required"
+            );
+            thread::park_timeout(Duration::from_millis(1));
+        }
+        let result = self
+            .vmm_thread
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| anyhow!("VMM thread panicked during release"))
+            .and_then(|result| result)
+            .and_then(|code| {
+                anyhow::ensure!(
+                    code == 0,
+                    "VMM exited with code {code}; resource release requires shim teardown"
+                );
+                Ok(code)
+            });
+        if let Err(error) = result {
+            let error = format!("{error:#}");
+            self.release_error = Some(error.clone());
+            anyhow::bail!("VMM release was not confirmed: {error}; shim teardown required");
+        }
         Ok(())
     }
 
+    fn request_until(&self, action: VmmAction, deadline: Instant) -> Result<VmmData> {
+        let _guard = loop {
+            // An expired new call cannot turn an already unknown transport
+            // into a safe pre-submission rejection.
+            if self.request_uncertain.load(Ordering::Acquire) || self.response_lock.is_poisoned() {
+                self.request_uncertain.store(true, Ordering::Release);
+                return Err(crate::SnapshotOutcomeUnknown(
+                    "prior VMM request was not confirmed".into(),
+                )
+                .into());
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "VMM request deadline expired before submission"
+            );
+            match self.response_lock.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(_)) => {
+                    self.request_uncertain.store(true, Ordering::Release);
+                    return Err(crate::SnapshotOutcomeUnknown(
+                        "VMM response lock is poisoned".into(),
+                    )
+                    .into());
+                }
+                Err(TryLockError::WouldBlock) => thread::yield_now(),
+            }
+        };
+        if self.request_uncertain.load(Ordering::Acquire) {
+            return Err(crate::SnapshotOutcomeUnknown(
+                "prior VMM request was not confirmed".into(),
+            )
+            .into());
+        }
+        let sender = self.to_vmm.as_ref().ok_or_else(|| {
+            crate::SnapshotOutcomeUnknown("VMM request channel is unavailable".into())
+        })?;
+        let receiver = self.from_vmm.as_ref().ok_or_else(|| {
+            crate::SnapshotOutcomeUnknown("VMM response channel is unavailable".into())
+        })?;
+        if let Err(error) = sender.send(Box::new(action)) {
+            self.request_uncertain.store(true, Ordering::Release);
+            return Err(crate::SnapshotOutcomeUnknown(error.to_string()).into());
+        }
+        if let Err(error) = self.to_vmm_fd.write(1) {
+            self.request_uncertain.store(true, Ordering::Release);
+            return Err(crate::SnapshotOutcomeUnknown(error.to_string()).into());
+        }
+        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(response) => (*response).map_err(anyhow::Error::new),
+            Err(error) => {
+                self.request_uncertain.store(true, Ordering::Release);
+                Err(
+                    crate::SnapshotOutcomeUnknown(format!("VMM reply not confirmed: {error}"))
+                        .into(),
+                )
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn preflight_capture(&self, generation: u64, deadline: Instant) -> Result<()> {
+        match self.request_until(
+            VmmAction::PreflightCapture {
+                generation,
+                deadline,
+            },
+            deadline,
+        )? {
+            VmmData::Empty => Ok(()),
+            _ => {
+                self.request_uncertain.store(true, Ordering::Release);
+                Err(crate::SnapshotOutcomeUnknown(
+                    "VMM returned an invalid capture preflight response".into(),
+                )
+                .into())
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn begin_capture(
+        &self,
+        generation: u64,
+        deadline: Instant,
+    ) -> Result<dragonball::snapshot::capture::CaptureReport> {
+        match self.request_until(
+            VmmAction::BeginCapture {
+                generation,
+                deadline,
+            },
+            deadline,
+        )? {
+            VmmData::CaptureReport(report) => Ok(report),
+            _ => anyhow::bail!("VMM returned an invalid capture proof"),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn export_held_snapshot(
+        &self,
+        generation: u64,
+        deadline: Instant,
+        files: dragonball::snapshot::capture::SnapshotFiles,
+    ) -> Result<()> {
+        match self.request_until(
+            VmmAction::ExportHeldSnapshot {
+                generation,
+                deadline,
+                files,
+            },
+            deadline,
+        )? {
+            VmmData::Empty => Ok(()),
+            _ => anyhow::bail!("VMM returned an invalid snapshot result"),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn load_snapshot_held(
+        &self,
+        generation: u64,
+        deadline: Instant,
+        files: dragonball::snapshot::capture::SnapshotFiles,
+    ) -> Result<dragonball::snapshot::capture::CaptureReport> {
+        match self.request_until(
+            VmmAction::LoadSnapshotHeld {
+                generation,
+                deadline,
+                files,
+            },
+            deadline,
+        )? {
+            VmmData::CaptureReport(report) => Ok(report),
+            _ => anyhow::bail!("VMM returned an invalid restore proof"),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn end_capture(&self, generation: u64, deadline: Instant, resume: bool) -> Result<()> {
+        match self.request_until(
+            VmmAction::EndCapture {
+                generation,
+                deadline,
+                resume,
+            },
+            deadline,
+        )? {
+            VmmData::Empty => Ok(()),
+            _ => anyhow::bail!("VMM returned an invalid capture release"),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn finalize_restore(&self, deadline: Instant) -> Result<bool> {
+        match self.request_until(VmmAction::FinalizeVsockRestore, deadline)? {
+            VmmData::VsockRestoreReady(ready) => Ok(ready),
+            _ => anyhow::bail!("VMM returned an invalid vsock restore result"),
+        }
+    }
+
     fn send_request(&self, vmm_action: VmmAction) -> Result<VmmResponse> {
+        let deadline = *self
+            .request_budget
+            .lock()
+            .map_err(|_| anyhow!("VMM request budget is poisoned"))?;
+        if let Some(deadline) = deadline {
+            return match self.request_until(vmm_action, deadline) {
+                Ok(data) => Ok(Box::new(Ok(data))),
+                Err(error) => match error.downcast::<VmmActionError>() {
+                    Ok(error) => Ok(Box::new(Err(error))),
+                    Err(error) => Err(error),
+                },
+            };
+        }
+        let _guard = self
+            .response_lock
+            .lock()
+            .map_err(|_| anyhow!("VMM response lock is poisoned"))?;
+        anyhow::ensure!(
+            !self.request_uncertain.load(Ordering::Acquire),
+            "VMM request outcome is unknown; shim teardown required"
+        );
         if let Some(ref to_vmm) = self.to_vmm {
             to_vmm
                 .send(Box::new(vmm_action.clone()))
@@ -458,6 +705,25 @@ impl VmmInstance {
         } else {
             Err(anyhow!("from_vmm is None"))
         }
+    }
+
+    /// Scope legacy configuration helpers to the restore transaction's budget.
+    /// The owning DragonballInner guard prevents another configuration job.
+    pub(super) fn request_budget(&self, deadline: Instant) -> Result<RequestBudget> {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "VMM configuration deadline expired"
+        );
+        let mut active = self
+            .request_budget
+            .lock()
+            .map_err(|_| anyhow!("VMM request budget is poisoned"))?;
+        anyhow::ensure!(
+            active.is_none(),
+            "VMM configuration budget is already active"
+        );
+        *active = Some(deadline);
+        Ok(RequestBudget(self.request_budget.clone()))
     }
 
     fn handle_request(&self, req: Request) -> Result<VmmData> {
@@ -501,5 +767,167 @@ impl VmmInstance {
             "After {} attempts, it still doesn't work.",
             REQUEST_RETRY
         ))
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod snapshot_tests {
+    use super::*;
+    use dragonball::snapshot::capture::{CaptureReport, MemoryLayout};
+
+    fn connected() -> (VmmInstance, Receiver<VmmRequest>, Sender<VmmResponse>) {
+        let (notify, _exit) = mpsc::channel(1);
+        let mut instance = VmmInstance::new("snapshot-forwarding", notify);
+        let (sender, requests) = unbounded();
+        let (responses, receiver) = unbounded();
+        instance.to_vmm = Some(sender);
+        instance.from_vmm = Some(receiver);
+        (instance, requests, responses)
+    }
+
+    #[test]
+    fn snapshot_forwarding_keeps_generation_and_owned_outputs() {
+        let (instance, requests, responses) = connected();
+        let files = dragonball::snapshot::capture::SnapshotFiles::new(
+            File::open("/dev/null").unwrap(),
+            File::open("/dev/null").unwrap(),
+        );
+        let expected_files = files.clone();
+        let worker = thread::spawn(move || {
+            let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(*request, VmmAction::SetVmConfiguration(_)));
+            responses.send(Box::new(Ok(VmmData::Empty))).unwrap();
+            let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(
+                *request,
+                VmmAction::PreflightCapture { generation: 7, .. }
+            ));
+            responses.send(Box::new(Ok(VmmData::Empty))).unwrap();
+            let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(
+                *request,
+                VmmAction::BeginCapture { generation: 7, .. }
+            ));
+            responses
+                .send(Box::new(Ok(VmmData::CaptureReport(CaptureReport {
+                    generation: 7,
+                    vcpu_acks: vec![],
+                    device_acks: vec![],
+                    memory_layout: MemoryLayout {
+                        regions: vec![],
+                        total_bytes: 0,
+                    },
+                }))))
+                .unwrap();
+            let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                matches!(*request, VmmAction::ExportHeldSnapshot { generation: 7, files, .. } if files == expected_files)
+            );
+            responses.send(Box::new(Ok(VmmData::Empty))).unwrap();
+            let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(
+                *request,
+                VmmAction::EndCapture {
+                    generation: 7,
+                    resume: false,
+                    ..
+                }
+            ));
+            responses.send(Box::new(Ok(VmmData::Empty))).unwrap();
+            for ready in [false, true] {
+                let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(matches!(*request, VmmAction::FinalizeVsockRestore));
+                responses
+                    .send(Box::new(Ok(VmmData::VsockRestoreReady(ready))))
+                    .unwrap();
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let budget = instance.request_budget(deadline).unwrap();
+        instance
+            .set_vm_configuration(VmConfigInfo::default())
+            .unwrap();
+        drop(budget);
+        assert!(instance.request_budget.lock().unwrap().is_none());
+        instance.preflight_capture(7, deadline).unwrap();
+        assert_eq!(instance.begin_capture(7, deadline).unwrap().generation, 7);
+        instance.export_held_snapshot(7, deadline, files).unwrap();
+        instance.end_capture(7, deadline, false).unwrap();
+        assert!(!instance.finalize_restore(deadline).unwrap());
+        assert!(instance.finalize_restore(deadline).unwrap());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn snapshot_forwarding_rejects_expired_and_uncertain_channels_before_submission() {
+        let (mut instance, requests, _responses) = connected();
+        let original = instance.to_vmm.as_ref().unwrap().clone();
+        assert!(instance
+            .run_vmm_server("cannot-restart", None)
+            .unwrap_err()
+            .to_string()
+            .contains("fresh instance"));
+        assert!(original.same_channel(instance.to_vmm.as_ref().unwrap()));
+        assert!(instance.request_budget(Instant::now()).is_err());
+        assert!(instance.begin_capture(1, Instant::now()).is_err());
+        assert!(requests.is_empty());
+        instance.request_uncertain.store(true, Ordering::Release);
+        assert!(instance
+            .preflight_capture(1, Instant::now())
+            .unwrap_err()
+            .is::<crate::SnapshotOutcomeUnknown>());
+        assert!(instance
+            .begin_capture(1, Instant::now() + Duration::from_secs(5))
+            .is_err());
+        assert!(instance
+            .send_request(VmmAction::GetVmConfiguration)
+            .is_err());
+        assert!(requests.is_empty());
+        let (poisoned, pending, _responses) = connected();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned.response_lock.lock().unwrap();
+            panic!("poison response ownership");
+        }));
+        assert!(poisoned
+            .preflight_capture(1, Instant::now())
+            .unwrap_err()
+            .is::<crate::SnapshotOutcomeUnknown>());
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn snapshot_forwarding_disconnect_cannot_consume_a_later_reply() {
+        let (instance, requests, responses) = connected();
+        drop(responses);
+        assert!(instance
+            .begin_capture(1, Instant::now() + Duration::from_secs(5))
+            .is_err());
+        assert!(instance.request_uncertain.load(Ordering::Acquire));
+        assert!(matches!(
+            *requests.try_recv().unwrap(),
+            VmmAction::BeginCapture { generation: 1, .. }
+        ));
+        assert!(instance
+            .end_capture(1, Instant::now() + Duration::from_secs(5), true)
+            .is_err());
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn snapshot_release_failure_is_sticky_after_join_handle_is_consumed() {
+        let (notify, _exit) = mpsc::channel(1);
+        let mut instance = VmmInstance::new("failed-release", notify);
+        instance.vmm_thread = Some(thread::spawn(|| anyhow::bail!("device teardown failed")));
+        while !instance.vmm_thread.as_ref().unwrap().is_finished() {
+            thread::yield_now();
+        }
+        for _ in 0..2 {
+            let error = instance
+                .stop_until(Instant::now() + Duration::from_secs(5))
+                .unwrap_err();
+            assert!(error.to_string().contains("device teardown failed"));
+        }
+        assert!(instance.release_error.is_some());
+        assert!(instance.ensure_unstarted().is_err());
     }
 }

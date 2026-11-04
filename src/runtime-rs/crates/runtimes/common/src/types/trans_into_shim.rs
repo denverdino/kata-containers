@@ -105,6 +105,8 @@ impl TryFrom<SandboxResponse> for sandbox_api::SandboxStatusResponse {
                 sandbox_id: resp.sandbox_id,
                 pid: resp.pid,
                 state: resp.state,
+                info: resp.info,
+                extra: resp.extra.into(),
                 created_at: option_system_time_into(resp.created_at),
                 exited_at: option_system_time_into(resp.exited_at),
                 ..Default::default()
@@ -114,6 +116,40 @@ impl TryFrom<SandboxResponse> for sandbox_api::SandboxStatusResponse {
                 type_name::<Self>().to_string()
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn status_preserves_info_and_extra() {
+        let extra = protobuf::well_known_types::any::Any {
+            type_url: "example.status".into(),
+            value: vec![1, 2, 3],
+            ..Default::default()
+        };
+        let response = sandbox_api::SandboxStatusResponse::try_from(
+            SandboxResponse::SandboxStatus(super::super::SandboxStatusInfo {
+                sandbox_id: "sandbox".into(),
+                pid: 42,
+                state: "running".into(),
+                info: std::collections::HashMap::from([(
+                    "runtime-key".into(),
+                    "runtime-value".into(),
+                )]),
+                extra: Some(extra.clone()),
+                created_at: None,
+                exited_at: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            response.info.get("runtime-key").map(String::as_str),
+            Some("runtime-value")
+        );
+        assert_eq!(response.extra.as_ref(), Some(&extra));
     }
 }
 
@@ -135,6 +171,58 @@ impl TryFrom<SandboxResponse> for sandbox_api::ShutdownSandboxResponse {
     fn try_from(from: SandboxResponse) -> Result<Self> {
         match from {
             SandboxResponse::ShutdownSandbox => Ok(Self::new()),
+            _ => Err(anyhow!(Error::UnexpectedSandboxResponse(
+                from,
+                type_name::<Self>().to_string()
+            ))),
+        }
+    }
+}
+
+impl TryFrom<SandboxResponse> for sandbox_api::CheckpointSandboxResponse {
+    type Error = anyhow::Error;
+
+    fn try_from(from: SandboxResponse) -> Result<Self> {
+        match from {
+            SandboxResponse::CheckpointSandbox => Ok(Self::new()),
+            _ => Err(anyhow!(Error::UnexpectedSandboxResponse(
+                from,
+                type_name::<Self>().to_string()
+            ))),
+        }
+    }
+}
+
+impl TryFrom<SandboxResponse> for sandbox_api::RestoreSandboxResponse {
+    type Error = anyhow::Error;
+
+    fn try_from(from: SandboxResponse) -> Result<Self> {
+        match from {
+            SandboxResponse::RestoreSandbox(resp) => {
+                let spec = if resp.spec.is_empty() && resp.spec_type_url.is_empty() {
+                    None
+                } else {
+                    let mut spec = protobuf::well_known_types::any::Any::new();
+                    spec.type_url = resp.spec_type_url;
+                    spec.value = resp.spec;
+                    Some(spec)
+                };
+                Ok(Self {
+                    pid: resp.pid,
+                    created_at: option_system_time_into(Some(resp.created_at)),
+                    spec: spec.into(),
+                    tasks: resp
+                        .tasks
+                        .into_iter()
+                        .map(|task| sandbox_api::RestoredSandboxTask {
+                            checkpoint_key: task.checkpoint_key,
+                            task_id: task.task_id,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                })
+            }
             _ => Err(anyhow!(Error::UnexpectedSandboxResponse(
                 from,
                 type_name::<Self>().to_string()

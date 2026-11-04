@@ -1295,6 +1295,7 @@ impl Vm {
             feature = "virtio-blk",
             feature = "virtio-net",
             feature = "virtio-balloon",
+            feature = "virtio-rng",
             feature = "virtio-pmem",
             feature = "virtio-vsock",
             feature = "virtio-fs",
@@ -1362,6 +1363,10 @@ impl Vm {
         #[cfg(feature = "virtio-balloon")]
         {
             device_states.balloon = Some(self.device_manager.balloon_manager.save_state(())?);
+        }
+        #[cfg(feature = "virtio-rng")]
+        {
+            device_states.rng = Some(self.device_manager.rng_manager.save_state(())?);
         }
         #[cfg(feature = "virtio-vsock")]
         {
@@ -1441,6 +1446,19 @@ impl Vm {
         {
             return Err(crate::snapshot::SnapshotError::InvalidSnapshot(
                 "balloon snapshots require held restore with checked memory ownership".into(),
+            ));
+        }
+
+        #[cfg(feature = "virtio-rng")]
+        if !self.device_manager.rng_manager.info_list.is_empty()
+            || state
+                .device_states
+                .rng
+                .as_ref()
+                .is_some_and(|state| !state.devices.is_empty())
+        {
+            return Err(crate::snapshot::SnapshotError::InvalidSnapshot(
+                "rng snapshots require held restore with a fresh entropy source".into(),
             ));
         }
 

@@ -75,8 +75,8 @@ impl TryFrom<NamedHypervisorConfig> for VmConfig {
         // Note how CH handles the different image types:
         //
         // - An initrd/initramfs is specified in PayloadConfig.
-        // - An image is specified in DiskConfig.
-        //   Note: pmem is not used as it's not properly supported by Cloud Hypervisor.
+        // - An image uses the selected VM rootfs driver, independently of
+        //   the driver for container block devices.
         let boot_info = cfg.boot_info;
 
         let use_initrd = !boot_info.initrd.is_empty();
@@ -96,11 +96,17 @@ impl TryFrom<NamedHypervisorConfig> for VmConfig {
         );
 
         let mut disks: Vec<DiskConfig> = vec![];
+        let mut pmem = None;
 
         if use_image {
-            let disk = DiskConfig::try_from(boot_info).map_err(VmConfigError::DiskError)?;
-
-            disks.push(disk);
+            if boot_info.vm_rootfs_driver == kata_types::config::hypervisor::VIRTIO_PMEM {
+                pmem = Some(vec![
+                    PmemConfig::try_from(&boot_info).map_err(VmConfigError::PmemError)?
+                ]);
+            } else {
+                let disk = DiskConfig::try_from(boot_info).map_err(VmConfigError::DiskError)?;
+                disks.push(disk);
+            }
         };
 
         // Append the cold-plugged block devices (such as the initdata image)
@@ -144,6 +150,7 @@ impl TryFrom<NamedHypervisorConfig> for VmConfig {
             net,
             devices: host_devices,
             disks,
+            pmem,
             vsock: Some(vsock),
             rng,
             balloon,
@@ -1371,6 +1378,41 @@ mod tests {
             assert!(result.is_ok(), "{}", msg);
             assert_eq!(&result.unwrap(), d.result.as_ref().unwrap(), "{}", msg);
         }
+    }
+
+    #[test]
+    fn test_named_snapshot_pmem_boot_profile() {
+        let sandbox = std::env::temp_dir().join(format!("kata-clh-pmem-{}", std::process::id()));
+        let mut cfg = HypervisorConfig::default();
+        cfg.cpu_info.default_vcpus = 1.0;
+        cfg.cpu_info.default_maxvcpus = 1;
+        cfg.memory_info.default_memory = 128;
+        cfg.boot_info.kernel = "kernel".into();
+        cfg.boot_info.image = "image".into();
+        cfg.blockdev_info.block_device_driver = "virtio-blk-pci".into();
+
+        for driver in ["virtio-pmem", "virtio-blk-pci", ""] {
+            cfg.boot_info.vm_rootfs_driver = driver.into();
+            let config = VmConfig::try_from(NamedHypervisorConfig {
+                cfg: cfg.clone(),
+                sandbox_path: sandbox.to_string_lossy().into_owned(),
+                vsock_socket_path: "vsock".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            let wire = serde_json::to_value(config).unwrap();
+            if driver == "virtio-pmem" {
+                assert_eq!(wire["pmem"][0]["file"], "image");
+                assert_eq!(wire["pmem"][0]["discard_writes"], true);
+                assert_eq!(wire["pmem"].as_array().unwrap().len(), 1);
+                assert!(wire["disks"].is_null());
+            } else {
+                assert_eq!(wire["disks"][0]["path"], "image");
+                assert_eq!(wire["disks"][0]["readonly"], true);
+                assert!(wire["pmem"].is_null());
+            }
+        }
+        fs::remove_dir_all(sandbox).unwrap();
     }
 
     #[test]

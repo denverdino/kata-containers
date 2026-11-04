@@ -32,6 +32,7 @@ use crate::ResourceUpdateOp;
 pub type CgroupManager = Box<dyn Manager>;
 
 const KILL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const DELETE_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn procs_dir(cgroup: &dyn Manager) -> Option<PathBuf> {
     // The unified hierarchy ignores the subsystem, while every v1 hierarchy
@@ -60,6 +61,72 @@ fn read_procs(dir: &Path) -> Result<Vec<i32>> {
         .lines()
         .map(|pid| pid.parse().context("parse cgroup.procs"))
         .collect()
+}
+
+async fn destroy_cgroup(
+    cgroup: &mut dyn Manager,
+    runtime_return: Option<&Path>,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    let unified = if cgroup.v2() && !cgroup.systemd() {
+        let dir = PathBuf::from(
+            cgroup
+                .cgroup_path(None)
+                .context("resolve owned unified cgroup")?,
+        );
+        // An empty OCI cgroups_path names the hierarchy root, not an owned group.
+        if dir == Path::new("/sys/fs/cgroup") {
+            return Ok(());
+        }
+        Some(dir)
+    } else {
+        None
+    };
+    if let Some(target) = runtime_return {
+        let dir = procs_dir(cgroup).context("resolve runtime cgroup")?;
+        let pid = process::id() as i32;
+        if read_procs(&dir)?.contains(&pid) {
+            // A delegated hierarchy root cannot accept internal processes.
+            fs::write(target.join("cgroup.procs"), format!("{pid}\n"))
+                .with_context(|| format!("return runtime to {}", target.display()))?;
+        }
+    }
+    if let Some(dir) = unified {
+        loop {
+            let procs = read_procs(&dir)?;
+            let populated = is_populated(&dir)?;
+            let busy = if procs.is_empty() && !populated {
+                // FsManager::destroy() moves remaining processes to the root.
+                // Delete only this group; never move or kill another process.
+                match fs::remove_dir(&dir) {
+                    Ok(()) => return Ok(()),
+                    Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+                    Err(error) if error.raw_os_error() == Some(Errno::EBUSY as i32) => Some(error),
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("remove cgroup {}", dir.display()));
+                    }
+                }
+            } else {
+                None
+            };
+            if tokio::time::Instant::now() >= deadline {
+                let context = format!(
+                    "cgroup {} was not deleted before deadline: procs={procs:?}, populated={populated}",
+                    dir.display()
+                );
+                return match busy {
+                    Some(error) => Err(error).context(context),
+                    None => Err(anyhow!(context)),
+                };
+            }
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + KILL_POLL_INTERVAL),
+            )
+            .await;
+        }
+    }
+    cgroup.destroy().context("destroy cgroup")
 }
 
 /// An empty cgroup.procs does not imply populated 0: exiting threads can still
@@ -145,6 +212,7 @@ pub(crate) struct CgroupsResourceInner {
     resources: HashMap<String, LinuxResources>,
     sandbox_cgroup: CgroupManager,
     overhead_cgroup: Option<CgroupManager>,
+    runtime_return_cgroup: Option<PathBuf>,
     /// User-facing config knob: whether vCPU pinning is allowed at all.
     /// Comes from TOML `enable_vcpus_pinning` or the per-pod annotation.
     enable_vcpus_pinning: bool,
@@ -277,6 +345,31 @@ impl CgroupsResourceInner {
         let (mut sandbox_cgroup, mut overhead_cgroup) =
             Self::new_cgroup_managers(config, false).context("create new cgroups")?;
 
+        let placement = overhead_cgroup
+            .as_deref()
+            .unwrap_or(sandbox_cgroup.as_ref());
+        let runtime_return_cgroup = if placement.v2() && !placement.systemd() {
+            let original = placement
+                .paths()
+                .get("")
+                .context("missing inherited unified cgroup")?;
+            let original = FsManager::new(original.trim_start_matches('/'))
+                .context("resolve inherited runtime cgroup")?;
+            let original = PathBuf::from(original.cgroup_path(None)?);
+            let managed =
+                std::iter::once(sandbox_cgroup.as_ref()).chain(overhead_cgroup.as_deref());
+            let mut outside = true;
+            for group in managed {
+                let path = PathBuf::from(group.cgroup_path(None)?);
+                if path != Path::new("/sys/fs/cgroup") {
+                    outside &= !original.starts_with(path);
+                }
+            }
+            outside.then_some(original)
+        } else {
+            None
+        };
+
         // The runtime is prioritized to be added to the overhead cgroup.
         let pid = CgroupPid::from(process::id() as u64);
         if let Some(overhead_cgroup) = overhead_cgroup.as_mut() {
@@ -301,6 +394,7 @@ impl CgroupsResourceInner {
             resources: HashMap::new(),
             sandbox_cgroup,
             overhead_cgroup,
+            runtime_return_cgroup,
             enable_vcpus_pinning: config.enable_vcpus_pinning,
             is_vcpus_pinning_on: false,
             sandbox_cgroup_deleted: false,
@@ -316,6 +410,8 @@ impl CgroupsResourceInner {
             resources: HashMap::new(),
             sandbox_cgroup,
             overhead_cgroup,
+            // A separate cleanup process never entered the restored groups.
+            runtime_return_cgroup: None,
             enable_vcpus_pinning: config.enable_vcpus_pinning,
             is_vcpus_pinning_on: false,
             sandbox_cgroup_deleted: false,
@@ -585,11 +681,15 @@ impl CgroupsResourceInner {
 
     pub(crate) async fn delete(&mut self) -> Result<()> {
         let mut errors = Vec::new();
+        let deadline = tokio::time::Instant::now() + DELETE_TIMEOUT;
         if !self.sandbox_cgroup_deleted {
-            match self
-                .sandbox_cgroup
-                .destroy()
-                .context("destroy sandbox cgroup")
+            match destroy_cgroup(
+                self.sandbox_cgroup.as_mut(),
+                self.runtime_return_cgroup.as_deref(),
+                deadline,
+            )
+            .await
+            .context("destroy sandbox cgroup")
             {
                 Ok(()) => self.sandbox_cgroup_deleted = true,
                 Err(e) => errors.push(e),
@@ -598,7 +698,14 @@ impl CgroupsResourceInner {
 
         if !self.overhead_cgroup_deleted {
             if let Some(overhead_cgroup) = self.overhead_cgroup.as_mut() {
-                match overhead_cgroup.destroy().context("destroy overhead cgroup") {
+                match destroy_cgroup(
+                    overhead_cgroup.as_mut(),
+                    self.runtime_return_cgroup.as_deref(),
+                    deadline,
+                )
+                .await
+                .context("destroy overhead cgroup")
+                {
                     Ok(()) => self.overhead_cgroup_deleted = true,
                     Err(e) => errors.push(e),
                 }
@@ -733,6 +840,7 @@ mod tests {
             resources: HashMap::new(),
             sandbox_cgroup: Box::new(FsManager::new("test_sandbox_cgroup_pinning").unwrap()),
             overhead_cgroup: None,
+            runtime_return_cgroup: None,
             enable_vcpus_pinning: enable_pinning,
             is_vcpus_pinning_on: false,
             sandbox_cgroup_deleted: false,
@@ -834,6 +942,142 @@ mod tests {
         let relative = relative.to_str()?.trim_start_matches('/').to_string();
         fs::create_dir(Path::new("/sys/fs/cgroup").join(&relative)).ok()?;
         Some(relative)
+    }
+
+    const WAITING_CHILD_ENV: &str = "KATA_CGROUP_DELETE_WAIT_CHILD";
+
+    fn own_child_cgroup(name: &str) -> String {
+        assert!(Path::new("/sys/fs/cgroup/cgroup.controllers").exists());
+        let own = fs::read_to_string("/proc/self/cgroup").unwrap();
+        let own = own
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .expect("unified cgroup path");
+        let relative = Path::new(own).join(name);
+        let relative = relative
+            .to_str()
+            .unwrap()
+            .trim_start_matches('/')
+            .to_string();
+        fs::create_dir(Path::new("/sys/fs/cgroup").join(&relative)).unwrap();
+        relative
+    }
+
+    fn wait_for_parent_if_child() {
+        if std::env::var_os(WAITING_CHILD_ENV).is_some() {
+            std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+            process::exit(0);
+        }
+    }
+
+    fn waiting_child(test: &str) -> (std::process::Child, std::process::ChildStdin) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--ignored", "--nocapture"])
+            .env(WAITING_CHILD_ENV, "1")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        (child, input)
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a delegated cgroup v2 hierarchy"]
+    async fn owned_cgroup_delete_waits_without_moving_other_processes() {
+        wait_for_parent_if_child();
+        let name = format!("kata-delete-wait-{}", process::id());
+        let relative = own_child_cgroup(&name);
+        let dir = Path::new("/sys/fs/cgroup").join(&relative);
+        let _cleanup = scopeguard::guard(dir.clone(), |dir| {
+            let _ = fs::remove_dir(dir);
+        });
+        let (child, input) = waiting_child(
+            "cgroups::resource_inner::tests::owned_cgroup_delete_waits_without_moving_other_processes",
+        );
+        let mut child = scopeguard::guard(child, |mut child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        fs::write(dir.join("cgroup.procs"), child.id().to_string()).unwrap();
+        let mut manager = FsManager::new(&relative).unwrap();
+        let mut deletion = Box::pin(destroy_cgroup(
+            &mut manager,
+            None,
+            tokio::time::Instant::now() + DELETE_TIMEOUT,
+        ));
+        assert!(futures::poll!(&mut deletion).is_pending());
+        assert!(read_procs(&dir).unwrap().contains(&(child.id() as i32)));
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        deletion.await.unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a delegated cgroup v2 hierarchy"]
+    async fn owned_cgroup_delete_timeout_keeps_other_processes_in_place() {
+        wait_for_parent_if_child();
+        let name = format!("kata-delete-busy-{}", process::id());
+        let relative = own_child_cgroup(&name);
+        let dir = Path::new("/sys/fs/cgroup").join(&relative);
+        let _cleanup = scopeguard::guard(dir.clone(), |dir| {
+            let _ = fs::remove_dir(dir);
+        });
+        let (child, _input) = waiting_child(
+            "cgroups::resource_inner::tests::owned_cgroup_delete_timeout_keeps_other_processes_in_place",
+        );
+        let child = scopeguard::guard(child, |mut child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        fs::write(dir.join("cgroup.procs"), child.id().to_string()).unwrap();
+        let mut manager = FsManager::new(&relative).unwrap();
+        let result = destroy_cgroup(&mut manager, None, tokio::time::Instant::now()).await;
+        assert!(result.is_err());
+        assert!(dir.exists());
+        assert!(read_procs(&dir).unwrap().contains(&(child.id() as i32)));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a cgroup v2 hierarchy"]
+    async fn owned_cgroup_delete_does_not_remove_hierarchy_root() {
+        let mut manager = FsManager::new("").unwrap();
+        assert!(manager.v2());
+        let root = PathBuf::from(manager.cgroup_path(None).unwrap());
+        assert_eq!(root, Path::new("/sys/fs/cgroup"));
+        assert!(read_procs(&root).unwrap().contains(&(process::id() as i32)));
+        destroy_cgroup(&mut manager, None, tokio::time::Instant::now())
+            .await
+            .unwrap();
+        assert!(root.exists());
+        assert!(read_procs(&root).unwrap().contains(&(process::id() as i32)));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a delegated cgroup v2 hierarchy"]
+    async fn owned_cgroup_delete_returns_runtime_when_sandbox_path_is_empty() {
+        let name = format!("kata-delete-overhead-{}", process::id());
+        let relative = own_child_cgroup(&name);
+        let dir = Path::new("/sys/fs/cgroup").join(&relative);
+        let inherited = dir.parent().unwrap().to_path_buf();
+        let _cleanup = scopeguard::guard((dir.clone(), inherited.clone()), |(dir, inherited)| {
+            let _ = fs::write(inherited.join("cgroup.procs"), process::id().to_string());
+            let _ = fs::remove_dir(dir);
+        });
+        let mut inner = CgroupsResourceInner::new(&CgroupConfig {
+            path: String::new(),
+            overhead_path: relative,
+            sandbox_cgroup_only: false,
+            enable_vcpus_pinning: false,
+        })
+        .unwrap();
+        assert_eq!(inner.runtime_return_cgroup, Some(inherited.clone()));
+        assert!(read_procs(&dir).unwrap().contains(&(process::id() as i32)));
+        inner.delete().await.unwrap();
+        assert!(!dir.exists());
+        assert!(read_procs(&inherited)
+            .unwrap()
+            .contains(&(process::id() as i32)));
     }
 
     #[tokio::test]

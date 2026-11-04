@@ -91,7 +91,7 @@ pub(crate) async fn setup_inline_virtiofs(d: &RwLock<DeviceManager>, id: &str) -
         source: source.clone(),
         fstype: ShareFsMountType::PASSTHROUGH,
         mount_point: mnt,
-        config: None,
+        config: Some(r#"{"preserve_file_identity":["snapshot-live"]}"#.into()),
         tag: String::from(MOUNT_GUEST_TAG),
         op: ShareFsMountOperation::Mount,
         prefetch_list_path: None,

@@ -8,28 +8,29 @@
 
 use std::convert::TryInto;
 
-use dragonball::{ALL_THREADS, VCPU_THREAD, VMM_THREAD};
+use anyhow::{bail, ensure, Context, Result};
+use dragonball::ALL_THREADS;
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
 
-pub fn get_seccomp_filter(thread_type: &str) -> BpfProgram {
+pub fn get_seccomp_filter(thread_type: &str) -> Result<BpfProgram> {
     let rules = match thread_type {
         ALL_THREADS => get_process_seccomp_rules(),
-        // Add rules for finer-grained restrictions as needed
-        VCPU_THREAD => vec![],
-        VMM_THREAD => vec![],
-        _ => {
-            warn!(sl!(), "Unknown thread type for seccomp: {}", thread_type);
-            vec![]
-        }
+        _ => bail!("unsupported Dragonball seccomp thread type {thread_type}"),
     };
-    SeccompFilter::new(
+    let filter = SeccompFilter::new(
         rules.into_iter().collect(),
         SeccompAction::Trap,
         SeccompAction::Allow,
-        std::env::consts::ARCH.try_into().unwrap(),
+        std::env::consts::ARCH
+            .try_into()
+            .context("select Dragonball seccomp architecture")?,
     )
-    .and_then(|f| f.try_into())
-    .unwrap_or_default()
+    .context("construct Dragonball seccomp filter")?;
+    let program: BpfProgram = filter
+        .try_into()
+        .context("compile Dragonball seccomp filter")?;
+    ensure!(!program.is_empty(), "Dragonball seccomp filter is empty");
+    Ok(program)
 }
 
 pub fn get_process_seccomp_rules() -> Vec<(i64, Vec<seccompiler::SeccompRule>)> {
@@ -88,6 +89,8 @@ pub fn get_process_seccomp_rules() -> Vec<(i64, Vec<seccompiler::SeccompRule>)> 
         (libc::SYS_fcntl, vec![]),
         (libc::SYS_fsync, vec![]),
         (libc::SYS_fdatasync, vec![]),
+        (libc::SYS_sync_file_range, vec![]),
+        (libc::SYS_syncfs, vec![]),
         (libc::SYS_ftruncate, vec![]),
         (libc::SYS_getcwd, vec![]),
         #[cfg(target_arch = "x86_64")]
@@ -113,6 +116,11 @@ pub fn get_process_seccomp_rules() -> Vec<(i64, Vec<seccompiler::SeccompRule>)> 
         (libc::SYS_gettid, vec![]),
         (libc::SYS_getxattr, vec![]),
         (libc::SYS_listxattr, vec![]),
+        (libc::SYS_fgetxattr, vec![]),
+        (libc::SYS_flistxattr, vec![]),
+        (libc::SYS_fsetxattr, vec![]),
+        (libc::SYS_fremovexattr, vec![]),
+        (libc::SYS_fchown, vec![]),
         (libc::SYS_name_to_handle_at, vec![]),
         (libc::SYS_tkill, vec![]),
         (libc::SYS_futex, vec![]),
@@ -224,4 +232,114 @@ pub fn get_process_seccomp_rules() -> Vec<(i64, Vec<seccompiler::SeccompRule>)> 
         (libc::SYS_fchmodat2, vec![]),
         (libc::SYS_pselect6, vec![]),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Seek, SeekFrom, Write},
+        os::fd::AsRawFd,
+        process::Command,
+    };
+
+    #[test]
+    fn snapshot_seccomp_allows_pipelined_memory_writeback() {
+        const CHILD: &str = "KATA_SHIM_SNAPSHOT_SECCOMP_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut file = tempfile::tempfile().unwrap();
+            let bytes = vec![0x9d; 4 * 1024 * 1024];
+            file.write_all(&bytes).unwrap();
+            let program = get_seccomp_filter(ALL_THREADS).unwrap();
+            seccompiler::apply_filter(&program).unwrap();
+            // Managed rootfs metadata uses pinned descriptors after VM startup,
+            // when the shim has already installed this filter.
+            let attribute = std::ffi::CString::new("user.kata-snapshot").unwrap();
+            let value = b"rootfs metadata";
+            assert_eq!(
+                unsafe { libc::fchown(file.as_raw_fd(), libc::geteuid(), libc::getegid()) },
+                0
+            );
+            assert_eq!(
+                unsafe {
+                    libc::fsetxattr(
+                        file.as_raw_fd(),
+                        attribute.as_ptr(),
+                        value.as_ptr().cast(),
+                        value.len(),
+                        0,
+                    )
+                },
+                0
+            );
+            let mut names = [0u8; 256];
+            let length = unsafe {
+                libc::flistxattr(file.as_raw_fd(), names.as_mut_ptr().cast(), names.len())
+            };
+            assert!(length > 0);
+            assert!(names[..length as usize]
+                .split(|byte| *byte == 0)
+                .any(|name| name == attribute.to_bytes()));
+            let mut actual_value = [0u8; 64];
+            let length = unsafe {
+                libc::fgetxattr(
+                    file.as_raw_fd(),
+                    attribute.as_ptr(),
+                    actual_value.as_mut_ptr().cast(),
+                    actual_value.len(),
+                )
+            };
+            assert_eq!(length, value.len() as isize);
+            assert_eq!(&actual_value[..length as usize], value);
+            assert_eq!(
+                unsafe { libc::fremovexattr(file.as_raw_fd(), attribute.as_ptr()) },
+                0
+            );
+            // Same writeback hint as the native sparse exporter. Final fsync
+            // and a byte oracle still verify the complete file afterward.
+            let result = unsafe {
+                libc::sync_file_range(
+                    file.as_raw_fd(),
+                    0,
+                    bytes.len() as i64,
+                    libc::SYNC_FILE_RANGE_WRITE,
+                )
+            };
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+            assert_eq!(
+                unsafe { libc::syncfs(file.as_raw_fd()) },
+                0,
+                "{}",
+                std::io::Error::last_os_error()
+            );
+            file.sync_all().unwrap();
+            file.seek(SeekFrom::Start(0)).unwrap();
+            let mut actual = Vec::new();
+            file.read_to_end(&mut actual).unwrap();
+            assert_eq!(actual, bytes);
+            return;
+        }
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "dragonball::seccomp::tests::snapshot_seccomp_allows_pipelined_memory_writeback",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "writeback under the production filter failed: {}",
+            status
+        );
+    }
+
+    #[test]
+    fn snapshot_seccomp_rejects_unimplemented_thread_profiles() {
+        for thread_type in ["vcpu", "vmm", "unknown"].iter() {
+            assert!(get_seccomp_filter(thread_type).is_err());
+        }
+        assert!(!get_seccomp_filter(ALL_THREADS).unwrap().is_empty());
+    }
 }

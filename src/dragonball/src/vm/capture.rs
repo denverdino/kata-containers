@@ -4,7 +4,8 @@
 use super::*;
 use crate::device_manager::capture::DeviceCaptureError;
 use crate::snapshot::capture::{
-    check_deadline, CaptureError, CaptureReport, CpuRequirements, SnapshotFiles, MAX_STATE_BYTES,
+    check_deadline, CaptureError, CaptureReport, CpuRequirements, MemorySnapshotMode,
+    SnapshotFiles, MAX_STATE_BYTES,
 };
 use crate::snapshot::{MicrovmState, SnapshotError};
 use dbs_snapshot::Persist;
@@ -310,12 +311,9 @@ impl Vm {
         Ok(())
     }
 
-    /// Stop CPUs and every supported device writer, retaining a generation proof.
-    pub fn begin_capture(
-        &mut self,
-        generation: u64,
-        deadline: Instant,
-    ) -> CaptureResult<CaptureReport> {
+    /// Check the running device/memory profile without installing a capture
+    /// session, advancing its generation or stopping guest execution.
+    pub fn preflight_capture(&self, generation: u64, deadline: Instant) -> CaptureResult<()> {
         self.validate_capture_request(generation, deadline)?;
         let initial = self.instance_state();
         if !matches!(initial, InstanceState::Running | InstanceState::Paused) {
@@ -325,11 +323,25 @@ impl Vm {
         }
         self.device_manager
             .preflight_capture(deadline)
-            .map_err(|e| CaptureError::Rejected(e.to_string()))?;
+            .map_err(|error| CaptureError::Rejected(error.to_string()))?;
+        self.address_space
+            .capture_layout()
+            .map_err(|error| CaptureError::Rejected(error.to_string()))?;
+        Ok(())
+    }
+
+    /// Stop CPUs and every supported device writer, retaining a generation proof.
+    pub fn begin_capture(
+        &mut self,
+        generation: u64,
+        deadline: Instant,
+    ) -> CaptureResult<CaptureReport> {
+        self.preflight_capture(generation, deadline)?;
+        let initial = self.instance_state();
         let layout = self
             .address_space
             .capture_layout()
-            .map_err(|e| CaptureError::Rejected(e.to_string()))?;
+            .map_err(|error| CaptureError::Rejected(error.to_string()))?;
         self.last_capture_generation = generation;
         // Install before sending anything: timeouts/disconnections cannot undo uncertain holds.
         self.capture_session = Some(VmCaptureSession {
@@ -451,12 +463,44 @@ impl Vm {
             let mut state = self.held_snapshot_metadata(&expected, deadline)?;
             let metadata_time = started.elapsed();
             let memory_started = Instant::now();
-            state.memory_state = Some(self.address_space.save_held_memory(
-                &self.vm_fd,
-                generation,
-                &files.memory,
-                deadline,
-            )?);
+            match files.memory_mode {
+                MemorySnapshotMode::Complete => {
+                    state.memory_state = Some(self.address_space.save_held_memory(
+                        &self.vm_fd,
+                        generation,
+                        &files.memory,
+                        deadline,
+                    )?);
+                }
+                MemorySnapshotMode::Delta if self.capture_source.is_some() => {
+                    let (memory, delta) = self.address_space.save_held_memory_delta(
+                        &self.vm_fd,
+                        generation,
+                        &files.memory,
+                        deadline,
+                    )?;
+                    // Fragmented or mostly rewritten memory is cheaper and
+                    // bounded as a complete sparse image. Never reset history.
+                    if delta.data_ranges.len() + delta.zero_ranges.len() > 65_536
+                        || delta.data_bytes > expected.total_bytes / 2
+                    {
+                        state.memory_state = Some(self.address_space.save_held_memory(
+                            &self.vm_fd,
+                            generation,
+                            &files.memory,
+                            deadline,
+                        )?);
+                    } else {
+                        state.memory_state = Some(memory);
+                        state.memory_delta = Some(delta);
+                    }
+                }
+                _ => {
+                    return Err(SnapshotError::InvalidSnapshot(
+                        "delta export requires an immutable restored base".into(),
+                    ))
+                }
+            }
             let memory_time = memory_started.elapsed();
             check_deadline(deadline)?;
             let state_started = Instant::now();
@@ -556,6 +600,7 @@ impl Vm {
                 }
             }
             self.shared_info.write().unwrap().state = InstanceState::Starting;
+            self.init_dmesg_logger();
             self.init_guest_memory_with_snapshot(Some((
                 state.memory_state.as_ref().unwrap(),
                 &files.memory,
@@ -666,6 +711,7 @@ impl Vm {
                 name != "block"
                     && name != "virtio_net"
                     && !(cfg!(feature = "virtio-balloon") && name == "balloon")
+                    && !(cfg!(feature = "virtio-rng") && name == "rng")
                     && !(cfg!(feature = "virtio-pmem") && name == "pmem")
                     && !(cfg!(feature = "virtio-fs") && name == "fs")
                     && !(cfg!(feature = "virtio-vsock") && name == "vsock")
@@ -678,7 +724,68 @@ impl Vm {
         }
         let state: MicrovmState =
             serde_json::from_value(value).map_err(crate::snapshot::PersistError::from)?;
+        match (&state.memory_delta, files.memory_mode) {
+            (None, MemorySnapshotMode::Complete) => {}
+            (Some(delta), MemorySnapshotMode::Materialized) => {
+                let memory = state
+                    .memory_state
+                    .as_ref()
+                    .ok_or_else(|| SnapshotError::InvalidSnapshot("missing RAM layout".into()))?;
+                let bytes = memory.regions.iter().try_fold(0u64, |sum, region| {
+                    sum.checked_add(region.size)
+                        .ok_or_else(|| SnapshotError::InvalidSnapshot("RAM size overflow".into()))
+                })?;
+                delta.validate(bytes, delta.data_bytes)?;
+                if files.memory.metadata()?.len() != bytes {
+                    return Err(SnapshotError::InvalidSnapshot(
+                        "materialized RAM has an incorrect length".into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(SnapshotError::InvalidSnapshot(
+                    "incremental RAM must be explicitly materialized before restore".into(),
+                ))
+            }
+        }
         state.validate_for_restore(self.vm_config.vcpu_count)?;
+        #[cfg(feature = "virtio-rng")]
+        {
+            let saved = state
+                .device_states
+                .rng
+                .as_ref()
+                .map(|state| state.devices.as_slice())
+                .unwrap_or(&[]);
+            let configured = &self.device_manager.rng_manager.info_list;
+            if saved.len() != configured.len() || saved.len() > 1 {
+                return Err(SnapshotError::InvalidSnapshot(
+                    "rng device set mismatch".into(),
+                ));
+            }
+            for device in saved {
+                let configured = configured
+                    .iter()
+                    .find(|info| info.config.src == device.config.src);
+                let crate::device_manager::persist::VirtioTransportState::Mmio(transport) =
+                    &device.transport;
+                if device.config.src != "/dev/urandom"
+                    || configured.is_none_or(|info| {
+                        info.config.use_shared_irq.unwrap_or(true)
+                            != device.config.use_shared_irq.unwrap_or(true)
+                            || info.config.use_generic_irq.unwrap_or(false)
+                                != device.config.use_generic_irq.unwrap_or(false)
+                    })
+                    || transport.queues.len() != 1
+                    || transport.queues[0].queue.max_size != 256
+                    || !transport.device_activated
+                {
+                    return Err(SnapshotError::InvalidSnapshot(
+                        "unsupported rng source or queue state".into(),
+                    ));
+                }
+            }
+        }
         #[cfg(feature = "virtio-balloon")]
         {
             let saved = state
@@ -1003,6 +1110,10 @@ impl Vm {
                 .balloon_manager
                 .restore_state(balloon, ())?;
         }
+        #[cfg(feature = "virtio-rng")]
+        if let Some(rng) = &state.device_states.rng {
+            self.device_manager.rng_manager.restore_state(rng, ())?;
+        }
         Ok(())
     }
 }
@@ -1082,6 +1193,31 @@ pub(super) mod tests {
 
     fn paused_counter_vm() -> (Vm, RealVcpuExecution) {
         paused_counter_vm_with_disk(None)
+    }
+
+    #[test]
+    fn capture_preflight_preserves_execution_and_generation() {
+        let (mut vm, _real) = paused_counter_vm();
+        vm.begin_capture(1, deadline()).unwrap();
+        vm.end_capture(1, deadline(), true).unwrap();
+        let memory = vm.address_space.vm_memory().unwrap();
+        let before = memory.read_obj::<u16>(GuestAddress(0x2000)).unwrap();
+        vm.preflight_capture(2, deadline()).unwrap();
+        vm.preflight_capture(2, deadline()).unwrap();
+        assert!(vm.capture_session.is_none());
+        assert_eq!(vm.last_capture_generation, 1);
+        assert_eq!(vm.instance_state(), InstanceState::Running);
+        let limit = deadline();
+        let mut observed = memory.read_obj::<u16>(GuestAddress(0x2000)).unwrap();
+        while observed == before && Instant::now() < limit {
+            std::thread::yield_now();
+            observed = memory.read_obj::<u16>(GuestAddress(0x2000)).unwrap();
+        }
+        assert_ne!(observed, before);
+        vm.begin_capture(2, deadline()).unwrap();
+        assert!(vm.preflight_capture(3, deadline()).is_err());
+        vm.end_capture(2, deadline(), false).unwrap();
+        vm.vcpu_manager().unwrap().exit_all_vcpus().unwrap();
     }
 
     #[cfg(feature = "virtio-vsock")]
@@ -1365,6 +1501,151 @@ pub(super) mod tests {
         let mut marker = [0; 22];
         image.as_file().read_exact_at(&mut marker, 0).unwrap();
         assert_eq!(&marker, b"immutable-system-image");
+    }
+
+    #[cfg(feature = "virtio-rng")]
+    fn configure_rng(vm: &mut Vm) {
+        use crate::config_manager::DeviceConfigInfo;
+        use crate::device_manager::rng_dev_mgr::RngDeviceConfigInfo;
+        vm.device_manager
+            .rng_manager
+            .info_list
+            .push(DeviceConfigInfo::new(RngDeviceConfigInfo {
+                src: "/dev/urandom".into(),
+                use_shared_irq: Some(false),
+                use_generic_irq: Some(false),
+            }));
+    }
+
+    #[cfg(feature = "virtio-rng")]
+    #[test]
+    fn m2_rng_held_restore_preserves_queues_and_tracks_entropy_dma() {
+        use crate::device_manager::{DbsMmioV2Device, DeviceOpContext};
+        use dbs_virtio_devices::persist::VirtioQueueState;
+        let (mut source, _real) = paused_counter_vm();
+        configure_rng(&mut source);
+        let mut context = DeviceOpContext::new(
+            Some(source.epoll_manager.clone()),
+            &source.device_manager,
+            source.vm_as().cloned(),
+            source.vm_address_space().cloned(),
+            false,
+            Some(source.vm_config.clone()),
+            source.shared_info.clone(),
+        );
+        source
+            .device_manager
+            .rng_manager
+            .attach_devices(&mut context)
+            .unwrap();
+        let device = source.device_manager.rng_manager.info_list[0]
+            .device
+            .as_ref()
+            .unwrap()
+            .clone();
+        let mmio = device.as_any().downcast_ref::<DbsMmioV2Device>().unwrap();
+        mmio.state().get_inner_device_mut().set_acked_features(1, 1);
+        let ram = source.address_space.vm_memory().unwrap();
+        ram.write_slice(&[0x5a; 128], GuestAddress(0x8000)).unwrap();
+        ram.write_obj(0x8000u64, GuestAddress(0x4000)).unwrap();
+        ram.write_obj(128u32, GuestAddress(0x4008)).unwrap();
+        ram.write_obj(2u16, GuestAddress(0x400c)).unwrap();
+        ram.write_obj(8u16, GuestAddress(0x4202)).unwrap();
+        ram.write_obj(0u16, GuestAddress(0x4204 + 7 * 2)).unwrap();
+        ram.write_obj(7u16, GuestAddress(0x4302)).unwrap();
+        let mut transport = mmio.save_state();
+        transport.queues[0].queue = VirtioQueueState {
+            max_size: 256,
+            size: 16,
+            ready: true,
+            next_avail: 7,
+            next_used: 7,
+            desc_table: 0x4000,
+            avail_ring: 0x4200,
+            used_ring: 0x4300,
+            ..Default::default()
+        };
+        transport.driver_status = 0xf;
+        transport.device_activated = true;
+        mmio.restore_state(&transport).unwrap();
+        let config = source.vm_config.clone();
+        let state = TempFile::new().unwrap();
+        let memory = TempFile::new().unwrap();
+        let input = files(&state, &memory);
+        let report = source.begin_capture(1, deadline()).unwrap();
+        assert_eq!(report.device_acks.len(), 1);
+        assert_eq!(report.device_acks[0].device_id, "rng:/dev/urandom");
+        source.export_held_snapshot(1, deadline(), &input).unwrap();
+        source.vcpu_manager().unwrap().exit_all_vcpus().unwrap();
+        drop(ram);
+        drop(source);
+        for generic in [false, true] {
+            let mut incompatible = super::super::tests::create_vm_instance();
+            incompatible.set_vm_config(config.clone());
+            configure_rng(&mut incompatible);
+            if generic {
+                incompatible.device_manager.rng_manager.info_list[0]
+                    .config
+                    .use_generic_irq = Some(true);
+            } else {
+                // None uses the shared-IRQ default, unlike this source's false.
+                incompatible.device_manager.rng_manager.info_list[0]
+                    .config
+                    .use_shared_irq = None;
+            }
+            let error = incompatible
+                .read_held_snapshot(&input)
+                .err()
+                .expect("incompatible rng IRQ state was accepted");
+            assert!(error.to_string().contains("rng"));
+            assert!(incompatible.vm_as().is_none());
+        }
+        let mut lower = vec![0; input.memory.metadata().unwrap().len() as usize];
+        input.memory.read_exact_at(&mut lower, 0).unwrap();
+        let epoll = EpollManager::default();
+        let vmm = Arc::new(Mutex::new(crate::vmm::tests::create_vmm_instance(
+            epoll.clone(),
+        )));
+        let mut events = EventManager::new(&vmm, epoll.clone()).unwrap();
+        let mut vmm = vmm.lock().unwrap();
+        let target = vmm.get_vm_mut().unwrap();
+        let real = RealVcpuExecution::new(target.vm_fd.clone());
+        target.set_vm_config(config);
+        configure_rng(target);
+        target
+            .load_snapshot_held(&mut events, Default::default(), &input, 1, deadline())
+            .unwrap();
+        let device = target.device_manager.rng_manager.info_list[0]
+            .device
+            .as_ref()
+            .unwrap()
+            .clone();
+        let mmio = device.as_any().downcast_ref::<DbsMmioV2Device>().unwrap();
+        assert_eq!(mmio.save_state().queues, transport.queues);
+        let ram = target.address_space.vm_memory().unwrap();
+        epoll.handle_events(0).unwrap();
+        assert_eq!(ram.read_obj::<u16>(GuestAddress(0x4302)).unwrap(), 7);
+        assert_eq!(ram.read_obj::<u8>(GuestAddress(0x8000)).unwrap(), 0x5a);
+        assert_eq!(real.run_count(), 0);
+        target.end_capture(1, deadline(), false).unwrap();
+        epoll.handle_events(0).unwrap();
+        assert_eq!(ram.read_obj::<u16>(GuestAddress(0x4302)).unwrap(), 8);
+        let mut entropy = [0; 128];
+        ram.read_slice(&mut entropy, GuestAddress(0x8000)).unwrap();
+        assert_ne!(entropy, [0x5a; 128]);
+        target.begin_capture(2, deadline()).unwrap();
+        let map = target.export_held_memory_map(2, deadline()).unwrap();
+        for page in [0x4000, 0x8000] {
+            assert!(map.changed_ranges.iter().any(
+                |range| range.image_offset <= page && range.image_offset + range.length > page
+            ));
+        }
+        let mut ancestor = vec![0; lower.len()];
+        input.memory.read_exact_at(&mut ancestor, 0).unwrap();
+        assert_eq!(ancestor, lower);
+        target.release_held_memory_map(2).unwrap();
+        target.end_capture(2, deadline(), false).unwrap();
+        target.vcpu_manager().unwrap().exit_all_vcpus().unwrap();
     }
 
     #[cfg(feature = "virtio-balloon")]
@@ -2029,6 +2310,12 @@ pub(super) mod tests {
 
     fn with_loaded_counter(test: impl FnOnce(&mut Vm, &SnapshotFiles)) {
         let (mut source, _real) = paused_counter_vm();
+        source
+            .address_space
+            .vm_memory()
+            .unwrap()
+            .write_slice(&[0x7d; 4096], GuestAddress(0x6000))
+            .unwrap();
         let config = source.vm_config.clone();
         let state = TempFile::new().unwrap();
         let memory = TempFile::new().unwrap();
@@ -2051,6 +2338,142 @@ pub(super) mod tests {
             .unwrap();
         test(target, &input);
         target.vcpu_manager().unwrap().exit_all_vcpus().unwrap();
+    }
+
+    #[test]
+    fn m2_held_restore_reconnects_com2_kernel_log() {
+        struct Messages(Arc<Mutex<Vec<String>>>);
+
+        impl slog::Drain for Messages {
+            type Ok = ();
+            type Err = slog::Never;
+
+            fn log(
+                &self,
+                record: &slog::Record,
+                _values: &slog::OwnedKVList,
+            ) -> std::result::Result<(), Self::Err> {
+                self.0.lock().unwrap().push(record.msg().to_string());
+                Ok(())
+            }
+        }
+
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let logger = slog::Logger::root(Messages(messages.clone()), slog::o!());
+        slog_scope::scope(&logger, || {
+            with_loaded_counter(|vm, _input| {
+                let mut io = vm.device_manager.io_manager();
+                for byte in b"restored COM2 kernel console\r\n" {
+                    io.pio_write(0x2f8, &[*byte]).unwrap();
+                }
+            });
+        });
+        assert!(messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|message| message == "restored COM2 kernel console"));
+    }
+
+    #[test]
+    fn m2_incremental_export_compacts_changes_and_records_zero_overrides() {
+        with_loaded_counter(|vm, input| {
+            let ram = vm.address_space.vm_memory().unwrap();
+            ram.write_slice(&[0x4c; 4096], GuestAddress(0x7000))
+                .unwrap();
+            ram.write_slice(&[0; 4096], GuestAddress(0x6000)).unwrap();
+            let state = TempFile::new().unwrap();
+            let delta = TempFile::new().unwrap();
+            let mut output = files(&state, &delta);
+            output.memory_mode = crate::snapshot::capture::MemorySnapshotMode::Delta;
+            vm.export_held_snapshot(1, deadline(), &output).unwrap();
+            assert_eq!(
+                delta.as_file().metadata().unwrap().len(),
+                4096,
+                "incremental DATA must exclude unchanged ancestors and zero pages"
+            );
+            let mut bytes = [0; 4096];
+            delta.as_file().read_exact_at(&mut bytes, 0).unwrap();
+            assert_eq!(bytes, [0x4c; 4096]);
+            state.as_file().seek(SeekFrom::Start(0)).unwrap();
+            let value: serde_json::Value = serde_json::from_reader(state.as_file()).unwrap();
+            assert_eq!(value["memory_delta"]["data_bytes"], 4096);
+            assert_eq!(
+                value["memory_delta"]["data_ranges"],
+                serde_json::json!([
+                    {"image_offset": 0x7000, "file_offset": 0, "length": 4096}
+                ])
+            );
+            assert_eq!(
+                value["memory_delta"]["zero_ranges"],
+                serde_json::json!([
+                    {"image_offset": 0x6000, "length": 4096}
+                ])
+            );
+            input.memory.read_exact_at(&mut bytes, 0x6000).unwrap();
+            assert_eq!(bytes, [0x7d; 4096], "delta export changed its ancestor");
+            let mut rejected = output.clone();
+            rejected.memory_mode = MemorySnapshotMode::Complete;
+            assert!(vm.read_held_snapshot(&rejected).is_err());
+            assert!(MicrovmState::load_from_file(state.as_path()).is_err());
+            let change: crate::snapshot::memory::MemoryDelta =
+                serde_json::from_value(value["memory_delta"].clone()).unwrap();
+            let view = TempFile::new().unwrap();
+            let mut source = input.memory.try_clone().unwrap();
+            source.seek(SeekFrom::Start(0)).unwrap();
+            std::io::copy(&mut source, &mut view.as_file()).unwrap();
+            change
+                .apply(&output.memory, view.as_file(), deadline())
+                .unwrap();
+            view.as_file().read_exact_at(&mut bytes, 0x6000).unwrap();
+            assert_eq!(bytes, [0; 4096]);
+            view.as_file().read_exact_at(&mut bytes, 0x7000).unwrap();
+            assert_eq!(bytes, [0x4c; 4096]);
+            let mut materialized = output.clone();
+            materialized.memory = Arc::new(view.as_file().try_clone().unwrap());
+            materialized.memory_mode = MemorySnapshotMode::Materialized;
+            vm.read_held_snapshot(&materialized).unwrap();
+            let mut invalid = change.clone();
+            invalid.zero_ranges[0].image_offset = 0x7000;
+            assert!(invalid
+                .apply(&output.memory, view.as_file(), deadline())
+                .is_err());
+            input.memory.read_exact_at(&mut bytes, 0x6000).unwrap();
+            assert_eq!(bytes, [0x7d; 4096]);
+            // Repeated capture still includes all changes against the same base.
+            vm.export_held_snapshot(1, deadline(), &output).unwrap();
+            assert_eq!(output.memory.metadata().unwrap().len(), 4096);
+        });
+    }
+
+    #[test]
+    fn m2_incremental_rebases_mostly_rewritten_memory() {
+        with_loaded_counter(|vm, _input| {
+            vm.address_space
+                .vm_memory()
+                .unwrap()
+                .write_slice(&vec![0x44; 9 * 1024 * 1024], GuestAddress(0x100000))
+                .unwrap();
+            let state = TempFile::new().unwrap();
+            let memory = TempFile::new().unwrap();
+            let mut output = files(&state, &memory);
+            output.memory_mode = MemorySnapshotMode::Delta;
+            vm.export_held_snapshot(1, deadline(), &output).unwrap();
+            assert_eq!(memory.as_file().metadata().unwrap().len(), 16 * 1024 * 1024);
+            let mut complete = output.clone();
+            complete.memory_mode = MemorySnapshotMode::Complete;
+            assert!(vm
+                .read_held_snapshot(&complete)
+                .unwrap()
+                .memory_delta
+                .is_none());
+            let mut bytes = [0; 4096];
+            memory
+                .as_file()
+                .read_exact_at(&mut bytes, 0x100000)
+                .unwrap();
+            assert_eq!(bytes, [0x44; 4096]);
+        });
     }
 
     #[test]

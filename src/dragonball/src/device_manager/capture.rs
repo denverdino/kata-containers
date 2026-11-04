@@ -69,6 +69,8 @@ enum CaptureControl {
     Vsock(dbs_virtio_devices::vsock::VsockCaptureControl),
     #[cfg(feature = "virtio-balloon")]
     Balloon(dbs_virtio_devices::balloon::BalloonCaptureControl),
+    #[cfg(feature = "virtio-rng")]
+    Rng(dbs_virtio_devices::rng::RngCaptureControl),
 }
 
 struct CaptureTarget {
@@ -96,6 +98,8 @@ impl CaptureTarget {
             CaptureControl::Vsock(control) => control.request_hold(generation, deadline),
             #[cfg(feature = "virtio-balloon")]
             CaptureControl::Balloon(control) => control.request_hold(generation, deadline),
+            #[cfg(feature = "virtio-rng")]
+            CaptureControl::Rng(control) => control.request_hold(generation, deadline),
         }
     }
 
@@ -111,6 +115,8 @@ impl CaptureTarget {
             CaptureControl::Vsock(control) => control.resume_capture(generation, deadline),
             #[cfg(feature = "virtio-balloon")]
             CaptureControl::Balloon(control) => control.resume_capture(generation, deadline),
+            #[cfg(feature = "virtio-rng")]
+            CaptureControl::Rng(control) => control.resume_capture(generation, deadline),
         }
     }
 }
@@ -190,6 +196,16 @@ impl DeviceManager {
 
     /// Arm all fresh MMIO devices before any activation is replayed.
     pub(crate) fn arm_capture_restore(&mut self, generation: CaptureGeneration) -> Result<()> {
+        #[cfg(feature = "virtio-rng")]
+        for info in self.rng_manager.info_list.iter() {
+            super::persist::arm_device_capture(
+                info.device
+                    .as_ref()
+                    .ok_or_else(|| DeviceCaptureError::Rejected("unattached virtio-rng".into()))?,
+                generation,
+            )
+            .map_err(|error| DeviceCaptureError::Rejected(error.to_string()))?;
+        }
         #[cfg(feature = "virtio-pmem")]
         for info in self.pmem_manager.info_list.iter() {
             super::persist::arm_device_capture(
@@ -296,9 +312,15 @@ impl DeviceManager {
             ));
         }
         #[cfg(feature = "virtio-rng")]
-        if !self.rng_manager.info_list.is_empty() {
+        if self.rng_manager.info_list.len() > 1
+            || self
+                .rng_manager
+                .info_list
+                .iter()
+                .any(|info| info.config.src != "/dev/urandom")
+        {
             return Err(DeviceCaptureError::Rejected(
-                "virtio-rng memory writer is unsupported".to_string(),
+                "unsupported virtio-rng entropy source or inventory".to_string(),
             ));
         }
         #[cfg(feature = "host-device")]
@@ -398,6 +420,23 @@ impl DeviceManager {
                 id: format!("balloon:{}", info.config.balloon_id),
                 flush_required: false,
                 control: CaptureControl::Balloon(control),
+            });
+        }
+        #[cfg(feature = "virtio-rng")]
+        for info in self.rng_manager.info_list.iter() {
+            let device = info
+                .device
+                .as_ref()
+                .ok_or_else(|| DeviceCaptureError::Rejected("unattached virtio-rng".into()))?;
+            let control = device_control::<dbs_virtio_devices::rng::Rng<GuestAddressSpaceImpl>, _>(
+                device,
+                deadline,
+                |rng| rng.capture_control(),
+            )?;
+            targets.push(CaptureTarget {
+                id: format!("rng:{}", info.config.src),
+                flush_required: false,
+                control: CaptureControl::Rng(control),
             });
         }
         #[cfg(feature = "virtio-fs")]
@@ -732,7 +771,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "virtio-rng")]
-    fn capture_rejects_rng_before_holding_active_net() {
+    fn capture_rejects_unattached_rng_before_holding_active_net() {
         use crate::config_manager::DeviceConfigInfo;
         use crate::device_manager::rng_dev_mgr::RngDeviceConfigInfo;
         use vm_memory::{Bytes, GuestAddress};

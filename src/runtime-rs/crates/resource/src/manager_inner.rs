@@ -78,6 +78,7 @@ struct ResourceCleanupSteps {
     bind_mounts: bool,
     share_fs_daemon: bool,
     share_fs_mount: bool,
+    snapshot_rootfs: bool,
     swap: bool,
     ephemeral_disks: bool,
 }
@@ -163,6 +164,31 @@ impl ResourceManagerInner {
         self.device_manager.clone()
     }
 
+    pub async fn preflight_scoped_snapshot(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool> {
+        if self.share_fs.is_none() {
+            let config = self.hypervisor.hypervisor_config().await;
+            let instance = share_fs::new(&self.sid, &config.shared_fs)?;
+            self.share_fs = Some(instance.share_fs);
+            self.nydus_share_fs = instance.nydus_share_fs;
+        }
+        let share = self.share_fs.as_ref().context("missing share filesystem")?;
+        tokio::time::timeout_at(deadline, share.preflight_scoped_snapshot(deadline)).await?
+    }
+
+    pub fn publish_snapshot_policy(
+        &self,
+        policy: &crate::share_fs::snapshot_policy::SnapshotFsPolicy,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        self.share_fs
+            .as_ref()
+            .context("missing share filesystem")?
+            .publish_snapshot_policy(policy, deadline)
+    }
+
     pub async fn prepare_before_start_vm(
         &mut self,
         device_configs: Vec<ResourceConfig>,
@@ -176,9 +202,14 @@ impl ResourceManagerInner {
                         .await?
                         .is_fs_sharing_supported()
                     {
-                        let instance = share_fs::new(&self.sid, &c).context("new share fs")?;
-                        instance
-                            .share_fs
+                        if self.share_fs.is_none() {
+                            let instance = share_fs::new(&self.sid, &c).context("new share fs")?;
+                            self.share_fs = Some(instance.share_fs);
+                            self.nydus_share_fs = instance.nydus_share_fs;
+                        }
+                        self.share_fs
+                            .as_ref()
+                            .context("missing share filesystem")?
                             .setup_device_before_start_vm(
                                 self.hypervisor.as_ref(),
                                 &self.device_manager,
@@ -190,9 +221,6 @@ impl ResourceManagerInner {
                         self.handle_sandbox_bindmounts(true)
                             .await
                             .context("failed setup sandbox bindmounts")?;
-
-                        self.share_fs = Some(instance.share_fs);
-                        self.nydus_share_fs = instance.nydus_share_fs;
                     };
                 }
                 ResourceConfig::Network(c) => {
@@ -389,6 +417,12 @@ impl ResourceManagerInner {
         Ok(())
     }
 
+    pub async fn setup_after_memory_restore(&self) -> Result<()> {
+        self.cgroups_resource
+            .setup_after_start_vm(self.hypervisor.as_ref())
+            .await
+    }
+
     pub async fn apply_network_to_agent(&self, network: &dyn Network) -> Result<()> {
         self.handle_interfaces(network)
             .await
@@ -481,6 +515,7 @@ impl ResourceManagerInner {
         bundle_path: &str,
         rootfs_mounts: &[Mount],
         annotations: &HashMap<String, String>,
+        restore: Option<crate::rootfs::RootfsRestore>,
     ) -> Result<Arc<dyn Rootfs>> {
         let adjust_rootfs_mounts = if !self
             .config()
@@ -504,6 +539,7 @@ impl ResourceManagerInner {
                 bundle_path,
                 &adjust_rootfs_mounts,
                 annotations,
+                restore,
             )
             .await
     }
@@ -1010,22 +1046,6 @@ impl ResourceManagerInner {
             }
         }
 
-        if !steps.cgroup {
-            info!(sl!(), "begin cgroup cleanup");
-            match self
-                .cgroups_resource
-                .delete()
-                .await
-                .context("delete cgroup")
-            {
-                Ok(()) => {
-                    steps.cgroup = true;
-                    info!(sl!(), "cgroup cleanup finished");
-                }
-                Err(e) => errors.push(e),
-            }
-        }
-
         // cleanup sandbox bind mounts: setup = false
         if !steps.bind_mounts {
             match self
@@ -1047,6 +1067,23 @@ impl ResourceManagerInner {
                 }
             } else {
                 steps.share_fs_daemon = true;
+            }
+        }
+
+        // The owned share-fs daemon must leave its cgroup before deletion.
+        if steps.share_fs_daemon && !steps.cgroup {
+            info!(sl!(), "begin cgroup cleanup");
+            match self
+                .cgroups_resource
+                .delete()
+                .await
+                .context("delete cgroup")
+            {
+                Ok(()) => {
+                    steps.cgroup = true;
+                    info!(sl!(), "cgroup cleanup finished");
+                }
+                Err(e) => errors.push(e),
             }
         }
 
@@ -1073,6 +1110,18 @@ impl ResourceManagerInner {
                     Ok(()) => steps.share_fs_mount = true,
                     Err(e) => errors.push(e),
                 }
+            }
+        }
+
+        if steps.share_fs_mount && !steps.snapshot_rootfs {
+            match self
+                .rootfs_resource
+                .cleanup_snapshot_roots(&self.device_manager)
+                .await
+                .context("cleanup private snapshot rootfs layouts")
+            {
+                Ok(()) => steps.snapshot_rootfs = true,
+                Err(error) => errors.push(error),
             }
         }
 

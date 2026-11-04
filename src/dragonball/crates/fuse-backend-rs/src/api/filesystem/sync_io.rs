@@ -464,6 +464,14 @@ pub trait FileSystem {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
 
+    /// Synchronize the backend filesystems exported through this filesystem.
+    /// Unsupported backends return EOPNOTSUPP so the kernel does not disable
+    /// future synchronization requests as it would after ENOSYS.
+    #[cfg(target_os = "linux")]
+    fn syncfs(&self, _ctx: &Context) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+    }
+
     /// Allocate requested space for file data.
     ///
     /// If this function returns success, then the file sytem must guarantee that it is possible to
@@ -1097,6 +1105,11 @@ impl<FS: FileSystem> FileSystem for Arc<FS> {
         handle: Self::Handle,
     ) -> io::Result<()> {
         self.deref().fsync(ctx, inode, datasync, handle)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn syncfs(&self, ctx: &Context) -> io::Result<()> {
+        self.deref().syncfs(ctx)
     }
 
     fn fallocate(

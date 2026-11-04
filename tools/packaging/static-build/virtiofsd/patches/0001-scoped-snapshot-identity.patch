@@ -1,0 +1,1921 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index bdbed36..d560529 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -644,6 +644,12 @@ dependencies = [
+  "windows-sys",
+ ]
+ 
++[[package]]
++name = "ryu"
++version = "1.0.23"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
++
+ [[package]]
+ name = "scopeguard"
+ version = "1.2.0"
+@@ -676,6 +682,17 @@ dependencies = [
+  "syn 2.0.111",
+ ]
+ 
++[[package]]
++name = "serde_json"
++version = "1.0.109"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cb0652c533506ad7a2e353cce269330d6afd8bdfb6d75e0ace5b35aacbd7b9e9"
++dependencies = [
++ "itoa",
++ "ryu",
++ "serde",
++]
++
+ [[package]]
+ name = "slab"
+ version = "0.4.7"
+@@ -877,6 +894,7 @@ dependencies = [
+  "log",
+  "postcard",
+  "serde",
++ "serde_json",
+  "syslog",
+  "vhost",
+  "vhost-user-backend",
+diff --git a/Cargo.toml b/Cargo.toml
+index a35c9e3..dc07050 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -34,6 +34,7 @@ libseccomp-sys = { version = "0.2", optional = true }
+ clap = { version = "4", features = ["derive"] }
+ postcard = { version = "1.0", features = ["use-std"] }
+ serde = { version = "1.0", features = ["derive"] }
++serde_json = "1.0"
+ vhost-user-backend = "0.22"
+ vhost = "0.16"
+ virtio-bindings = "0.2.7"
+diff --git a/src/main.rs b/src/main.rs
+index e92a742..509fb55 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -235,6 +235,10 @@ struct Opt {
+     #[arg(long = "print-capabilities")]
+     print_capabilities: bool,
+ 
++    /// Kata-managed private control directory, outside the guest shared tree.
++    #[arg(long)]
++    snapshot_policy_dir_fd: Option<RawFd>,
++
+     /// Modify the list of capabilities, e.g., --modcaps=+sys_admin:-chown
+     #[arg(long)]
+     modcaps: Option<String>,
+@@ -513,7 +517,8 @@ fn print_capabilities() {
+     println!("    \"migrate-precopy\",");
+     println!("    \"posix-acl-negotiation-mode\",");
+     println!("    \"security-label-negotiation-mode\",");
+-    println!("    \"separate-options\"");
++    println!("    \"separate-options\",");
++    println!("    \"snapshot-scoped-identity-v1\"");
+     println!("  ]");
+     println!("}}");
+ }
+@@ -819,6 +824,25 @@ fn main() {
+         warn!("File descriptor count limit is very small, leaving only {guest_fd_limit} file descriptors for the guest");
+     }
+ 
++    let snapshot_policy = opt
++        .snapshot_policy_dir_fd
++        .map(|fd| {
++            if fd < 3 {
++                return Err(std::io::Error::new(
++                    std::io::ErrorKind::InvalidInput,
++                    "invalid snapshot control FD",
++                ));
++            }
++            // The option transfers this inherited private FD to the daemon.
++            passthrough::scoped_snapshot::Control::new(unsafe { std::fs::File::from_raw_fd(fd) })
++                .map(Arc::new)
++        })
++        .transpose()
++        .unwrap_or_else(|error| {
++            error!("Snapshot control: {error}");
++            process::exit(1)
++        });
++
+     let mut sandbox = Sandbox::new(
+         shared_dir.to_string(),
+         opt.sandbox,
+@@ -839,6 +863,7 @@ fn main() {
+     });
+ 
+     let fs_cfg = passthrough::Config {
++        snapshot_policy,
+         entry_timeout: timeout,
+         attr_timeout: timeout,
+         cache_policy: opt.cache,
+diff --git a/src/passthrough/device_state/deserialization.rs b/src/passthrough/device_state/deserialization.rs
+index 83430a0..4846a35 100644
+--- a/src/passthrough/device_state/deserialization.rs
++++ b/src/passthrough/device_state/deserialization.rs
+@@ -213,6 +213,27 @@ impl serialized::Inode {
+         fs: &PassthroughFs,
+         mount_fds: &HashMap<u64, Arc<MountFd>>,
+     ) -> io::Result<bool> {
++        if fs.cfg.snapshot_policy.is_some()
++            && crate::passthrough::scoped_snapshot::restored_scope(fs, self.id).live()
++        {
++            // Path locations carry one saved strong parent reference. Consume it
++            // even though live resolution uses its independently pinned resource root.
++            let parent_reference =
++                if let serialized::InodeLocation::Path { parent, .. } = &self.location {
++                    let Some(data) = fs.inodes.get(*parent) else {
++                        return Ok(false);
++                    };
++                    Some(unsafe { StrongInodeReference::new_no_increment(data, &fs.inodes) })
++                } else {
++                    None
++                };
++            let inode_data =
++                crate::passthrough::scoped_snapshot::restore_inode(fs, self.id, self.refcount)?
++                    .ok_or_else(|| other_io_error("missing live inode scope"))?;
++            fs.inodes.new_inode(inode_data)?;
++            drop(parent_reference);
++            return Ok(true);
++        }
+         match &self.location {
+             serialized::InodeLocation::RootNode => {
+                 if self.id != fuse::ROOT_ID {
+@@ -256,6 +277,7 @@ impl serialized::Inode {
+                     Err(err) => self.deserialize_invalid_inode(fs, err)?,
+                 };
+ 
++                crate::passthrough::scoped_snapshot::validate_private(fs, &inode_data)?;
+                 fs.inodes.new_inode(inode_data)?;
+                 Ok(true)
+             }
+@@ -266,6 +288,7 @@ impl serialized::Inode {
+                     format!("Migration source has lost inode {}", self.id),
+                 );
+                 let inode_data = self.deserialize_invalid_inode(fs, err)?;
++                crate::passthrough::scoped_snapshot::validate_private(fs, &inode_data)?;
+                 fs.inodes.new_inode(inode_data)?;
+                 Ok(true)
+             }
+@@ -286,6 +309,7 @@ impl serialized::Inode {
+                     .deserialize_path(fs, shared_dir, filename)
+                     .or_else(|err| self.deserialize_invalid_inode(fs, err))?;
+ 
++                crate::passthrough::scoped_snapshot::validate_private(fs, &inode_data)?;
+                 fs.inodes.new_inode(inode_data)?;
+                 Ok(true)
+             }
+@@ -301,6 +325,7 @@ impl serialized::Inode {
+                     .deserialize_file_handle(fs, mount_fds, handle)
+                     .or_else(|err| self.deserialize_invalid_inode(fs, err))?;
+ 
++                crate::passthrough::scoped_snapshot::validate_private(fs, &inode_data)?;
+                 fs.inodes.new_inode(inode_data)?;
+                 Ok(true)
+             }
+@@ -387,6 +412,7 @@ impl serialized::Inode {
+             },
+             mode: st.st.st_mode,
+             migration_info: Mutex::new(None),
++            snapshot_scope: crate::passthrough::scoped_snapshot::restored_scope(fs, self.id),
+         })
+     }
+ 
+@@ -410,6 +436,9 @@ impl serialized::Inode {
+                     ids: Default::default(),
+                     mode: Default::default(),
+                     migration_info: Default::default(),
++                    snapshot_scope: crate::passthrough::scoped_snapshot::restored_scope(
++                        fs, self.id,
++                    ),
+                 })
+             }
+         }
+@@ -473,6 +502,7 @@ impl serialized::Inode {
+             },
+             mode: st.st.st_mode,
+             migration_info: Mutex::new(None),
++            snapshot_scope: crate::passthrough::scoped_snapshot::restored_scope(fs, self.id),
+         })
+     }
+ }
+@@ -508,6 +538,9 @@ impl serialized::Handle {
+ 
+                 let handle_data_file = match handle_data_file {
+                     Ok(hdf) => hdf,
++                    Err(_) if inode.snapshot_scope.stale => {
++                        HandleDataFile::Invalid(Arc::new(io::Error::from_raw_os_error(libc::EIO)))
++                    }
+                     Err(err) => match fs.cfg.migration_on_error {
+                         MigrationOnError::Abort => return Err(err),
+                         MigrationOnError::GuestError => {
+diff --git a/src/passthrough/device_state/mod.rs b/src/passthrough/device_state/mod.rs
+index d7d6df9..1c7f7b4 100644
+--- a/src/passthrough/device_state/mod.rs
++++ b/src/passthrough/device_state/mod.rs
+@@ -28,6 +28,37 @@ use std::io::{self, Read, Write};
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::Arc;
+ 
++fn validate_scoped_paths(
++    base: &serialized::PassthroughFsV2,
++    scoped: &super::scoped_snapshot::State,
++) -> io::Result<()> {
++    for inode in &base.v1.inodes {
++        let scope = scoped
++            .inodes
++            .get(&inode.id)
++            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing scoped inode"))?;
++        match &inode.location {
++            serialized::InodeLocation::Path { parent, filename } => {
++                let parent = scoped.inodes.get(parent).ok_or_else(|| {
++                    io::Error::new(io::ErrorKind::InvalidData, "missing scoped parent")
++                })?;
++                scope.validate_parent(parent, filename)?;
++            }
++            serialized::InodeLocation::FullPath { filename } => {
++                scope.validate_full_path(filename)?
++            }
++            serialized::InodeLocation::FileHandle { .. } => {
++                return Err(io::Error::new(
++                    io::ErrorKind::InvalidData,
++                    "scoped profile requires paths",
++                ))
++            }
++            _ => {}
++        }
++    }
++    Ok(())
++}
++
+ /// Adds serialization (migration) capabilities to `PassthroughFs`
+ impl SerializableFileSystem for PassthroughFs {
+     fn prepare_serialization(&self, cancel: Arc<AtomicBool>) {
+@@ -80,9 +111,31 @@ impl SerializableFileSystem for PassthroughFs {
+             }
+         }
+ 
+-        let state = serialized::PassthroughFs::V2(self.into());
++        let state = (|| -> io::Result<serialized::PassthroughFs> {
++            let base: serialized::PassthroughFsV2 = self.into();
++            let state = if self.cfg.snapshot_policy.is_some() {
++                let scoped = super::scoped_snapshot::capture(self)?;
++                for inode in &base.v1.inodes {
++                    let scope = scoped.inodes.get(&inode.id).ok_or_else(|| {
++                        io::Error::new(io::ErrorKind::InvalidData, "missing scoped inode")
++                    })?;
++                    if matches!(inode.location, serialized::InodeLocation::Invalid) && !scope.live()
++                    {
++                        return Err(io::Error::new(
++                            io::ErrorKind::InvalidData,
++                            "private inode has no restorable path",
++                        ));
++                    }
++                }
++                validate_scoped_paths(&base, &scoped)?;
++                serialized::PassthroughFs::V3 { base, scoped }
++            } else {
++                serialized::PassthroughFs::V2(base)
++            };
++            Ok(state)
++        })();
+         self.inodes.clear_migration_info();
+-        let serialized: Vec<u8> = state.try_into()?;
++        let serialized: Vec<u8> = state?.try_into()?;
+         state_pipe.write_all(&serialized)?;
+         Ok(())
+     }
+@@ -91,8 +144,48 @@ impl SerializableFileSystem for PassthroughFs {
+         let mut serialized: Vec<u8> = Vec::new();
+         state_pipe.read_to_end(&mut serialized)?;
+         match serialized::PassthroughFs::try_from(serialized)? {
+-            serialized::PassthroughFs::V1(state) => state.apply(self)?,
+-            serialized::PassthroughFs::V2(state) => state.apply(self)?,
++            serialized::PassthroughFs::V1(state) => {
++                if self.cfg.snapshot_policy.is_some() {
++                    return Err(io::Error::new(
++                        io::ErrorKind::InvalidData,
++                        "scoped profile rejects old state",
++                    ));
++                }
++                state.apply(self)?;
++            }
++            serialized::PassthroughFs::V2(state) => {
++                if self.cfg.snapshot_policy.is_some() {
++                    return Err(io::Error::new(
++                        io::ErrorKind::InvalidData,
++                        "scoped profile rejects old state",
++                    ));
++                }
++                state.apply(self)?;
++            }
++            serialized::PassthroughFs::V3 { base, scoped } => {
++                if self.cfg.snapshot_policy.is_none() {
++                    return Err(io::Error::new(
++                        io::ErrorKind::InvalidData,
++                        "scoped state requires scoped profile",
++                    ));
++                }
++                let ids: std::collections::BTreeSet<_> =
++                    base.v1.inodes.iter().map(|i| i.id).collect();
++                if ids.len() != base.v1.inodes.len()
++                    || ids.len() != scoped.inodes.len()
++                    || ids.iter().any(|id| !scoped.inodes.contains_key(id))
++                {
++                    return Err(io::Error::new(
++                        io::ErrorKind::InvalidData,
++                        "scoped inode inventory differs",
++                    ));
++                }
++                validate_scoped_paths(&base, &scoped)?;
++                super::scoped_snapshot::begin_restore(self, scoped)?;
++                let result = base.apply(self);
++                self.snapshot_restore.lock().unwrap().take();
++                result?;
++            }
+         };
+         Ok(())
+     }
+diff --git a/src/passthrough/device_state/preserialization/find_paths.rs b/src/passthrough/device_state/preserialization/find_paths.rs
+index 3c2c82a..05d1d8c 100644
+--- a/src/passthrough/device_state/preserialization/find_paths.rs
++++ b/src/passthrough/device_state/preserialization/find_paths.rs
+@@ -305,6 +305,11 @@ impl<'a> Constructor<'a> {
+             ids,
+             mode: stat.st.st_mode,
+             migration_info: Mutex::new(Some(mig_info)),
++            snapshot_scope: if self.fs.cfg.snapshot_policy.is_some() {
++                parent_reference.get().snapshot_scope.child(name)?
++            } else {
++                Default::default()
++            },
+         };
+ 
+         Ok(Some(self.fs.inodes.get_or_insert(new_inode)?))
+diff --git a/src/passthrough/device_state/serialized.rs b/src/passthrough/device_state/serialized.rs
+index cc05e24..e23c970 100644
+--- a/src/passthrough/device_state/serialized.rs
++++ b/src/passthrough/device_state/serialized.rs
+@@ -23,6 +23,12 @@ pub(super) enum PassthroughFs {
+ 
+     /// Version with mount point paths (for migrating file handles)
+     V2(PassthroughFsV2),
++
++    /// Kata scoped identity profile; never accepted by an unscoped daemon.
++    V3 {
++        base: PassthroughFsV2,
++        scoped: crate::passthrough::scoped_snapshot::State,
++    },
+ }
+ 
+ /// v1 of our serialized migration stream.
+diff --git a/src/passthrough/inode_store.rs b/src/passthrough/inode_store.rs
+index fc9c7c5..6f8492c 100644
+--- a/src/passthrough/inode_store.rs
++++ b/src/passthrough/inode_store.rs
+@@ -63,6 +63,7 @@ pub(crate) struct InodeData {
+     // while the store is locked, `InodeMigrationInfo` (e.g. as part of an `InodeData`) is dropped
+     // only by using `drop_unlocked()` for a potentially contained strong reference.
+     pub(super) migration_info: Mutex<Option<InodeMigrationInfo>>,
++    pub(super) snapshot_scope: super::scoped_snapshot::InodeScope,
+ }
+ 
+ /**
+@@ -137,6 +138,7 @@ impl<'a> InodeData {
+                 let file = h.open(libc::O_PATH)?;
+                 Ok(InodeFile::Owned(file))
+             }
++            FileOrHandle::Invalid(_) if self.snapshot_scope.stale => Err(io::Error::from_raw_os_error(libc::EIO)),
+             FileOrHandle::Invalid(err) => Err(io::Error::new(
+                 err.kind(),
+                 format!("Inode is invalid because of an error during the preceding migration, which was: {err}"),
+@@ -182,6 +184,7 @@ impl<'a> InodeData {
+                 let new_file = h.open(flags)?;
+                 Ok(InodeFile::Owned(new_file))
+             }
++            FileOrHandle::Invalid(_) if self.snapshot_scope.stale => Err(io::Error::from_raw_os_error(libc::EIO)),
+             FileOrHandle::Invalid(err) => Err(io::Error::new(
+                 err.kind(),
+                 format!("Inode is invalid because of an error during the preceding migration, which was: {err}"),
+@@ -441,7 +444,14 @@ impl InodeStore {
+         if let Ok(inode) = self.do_claim_inode(&inner, handle, &inode_data.ids) {
+             // `InodeData`s should not be dropped while the inode store is locked, so drop the lock
+             // before `inode_data`
++            let compatible = inode
++                .get()
++                .snapshot_scope
++                .same_policy(&inode_data.snapshot_scope);
+             drop(inner);
++            if !compatible {
++                return Err(other_io_error("inode alias crosses storage policy"));
++            }
+             return Ok(inode);
+         }
+         if inner.contains(inode_data.inode) {
+diff --git a/src/passthrough/mod.rs b/src/passthrough/mod.rs
+index 6031227..ff510ca 100644
+--- a/src/passthrough/mod.rs
++++ b/src/passthrough/mod.rs
+@@ -9,6 +9,7 @@ mod guest_fd_limit;
+ pub mod inode_store;
+ pub mod mount_fd;
+ pub mod read_only;
++pub mod scoped_snapshot;
+ pub mod stat;
+ pub mod util;
+ pub mod xattrmap;
+@@ -267,6 +268,8 @@ impl FromStr for MigrationMode {
+ /// Options that configure the behavior of the file system.
+ #[derive(Debug)]
+ pub struct Config {
++    /// Private control directory for scoped snapshot identity.
++    pub snapshot_policy: Option<Arc<scoped_snapshot::Control>>,
+     /// How long the FUSE client should consider directory entries to be valid. If the contents of a
+     /// directory can only be modified by the FUSE client (i.e., the file system has exclusive
+     /// access), then this should be a large value.
+@@ -454,6 +457,7 @@ pub struct Config {
+ impl Default for Config {
+     fn default() -> Self {
+         Config {
++            snapshot_policy: None,
+             entry_timeout: Duration::from_secs(5),
+             attr_timeout: Duration::from_secs(5),
+             cache_policy: Default::default(),
+@@ -543,6 +547,8 @@ pub struct PassthroughFs {
+     // should then also make sure newly created inodes immediately have their migration info set.
+     track_migration_info: AtomicBool,
+ 
++    snapshot_restore: Mutex<Option<scoped_snapshot::Restore>>,
++
+     cfg: Config,
+ 
+     /// Map to translate between host and guest UIDs.
+@@ -554,6 +560,7 @@ pub struct PassthroughFs {
+ 
+ impl PassthroughFs {
+     pub fn new(mut cfg: Config) -> io::Result<PassthroughFs> {
++        scoped_snapshot::validate_config(&cfg)?;
+         let proc_self_fd = if let Some(fd) = cfg.proc_sfd_rawfd.take() {
+             fd
+         } else {
+@@ -614,6 +621,7 @@ impl PassthroughFs {
+             sup_group_extension: AtomicBool::new(false),
+             os_facts: oslib::OsFacts::new(),
+             track_migration_info: AtomicBool::new(false),
++            snapshot_restore: Mutex::new(None),
+             cfg,
+             uid_map,
+             gid_map,
+@@ -918,6 +926,20 @@ impl PassthroughFs {
+     fn do_lookup(&self, parent: Inode, name: &CStr) -> io::Result<Entry> {
+         let p = self.inodes.get(parent).ok_or_else(ebadf)?;
+         let (existing_inode, path_fd, st, handle) = self.try_lookup_implementation(&p, name)?;
++        let snapshot_scope = if self.cfg.snapshot_policy.is_some() {
++            p.snapshot_scope.child(name)?
++        } else {
++            Default::default()
++        };
++        if let Some(existing) = &existing_inode {
++            if !existing.get().snapshot_scope.same_policy(&snapshot_scope) {
++                return Err(io::Error::new(
++                    io::ErrorKind::InvalidData,
++                    "inode alias crosses storage policy",
++                ));
++            }
++        }
++        let live = snapshot_scope.live();
+ 
+         let mut attr_flags: u32 = 0;
+ 
+@@ -960,6 +982,7 @@ impl PassthroughFs {
+                 },
+                 mode: st.st.st_mode,
+                 migration_info: Mutex::new(mig_info),
++                snapshot_scope,
+             };
+             self.inodes.get_or_insert(inode_data)?
+         };
+@@ -977,8 +1000,16 @@ impl PassthroughFs {
+             inode: unsafe { inode.leak() },
+             generation: 0,
+             attr,
+-            attr_timeout: self.cfg.attr_timeout,
+-            entry_timeout: self.cfg.entry_timeout,
++            attr_timeout: if live {
++                Duration::ZERO
++            } else {
++                self.cfg.attr_timeout
++            },
++            entry_timeout: if live {
++                Duration::ZERO
++            } else {
++                self.cfg.entry_timeout
++            },
+         })
+     }
+ 
+@@ -1047,6 +1078,9 @@ impl PassthroughFs {
+             _ => {}
+         };
+ 
++        inode_data
++            .snapshot_scope
++            .cache_options(&mut opts, inode_data.mode & libc::S_IFMT == libc::S_IFDIR);
+         Ok((Some(handle), opts))
+     }
+ 
+@@ -1075,7 +1109,14 @@ impl PassthroughFs {
+             |gid| self.map_host_gid(gid),
+         )?;
+ 
+-        Ok((attr, self.cfg.attr_timeout))
++        Ok((
++            attr,
++            if data.snapshot_scope.live() {
++                Duration::ZERO
++            } else {
++                self.cfg.attr_timeout
++            },
++        ))
+     }
+ 
+     fn do_unlink(&self, parent: Inode, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+@@ -1379,6 +1420,7 @@ impl PassthroughFs {
+             },
+             mode: st.st.st_mode,
+             migration_info: Mutex::new(migration_info),
++            snapshot_scope: scoped_snapshot::restored_scope(self, fuse::ROOT_ID),
+         };
+         self.inodes.new_inode(inode)?;
+         Ok(())
+@@ -1875,6 +1917,9 @@ impl FileSystem for PassthroughFs {
+             _ => {}
+         };
+ 
++        if let Some(inode) = self.inodes.get(entry.inode) {
++            inode.snapshot_scope.cache_options(&mut opts, false);
++        }
+         Ok((entry, Some(handle), opts))
+     }
+ 
+@@ -2119,6 +2164,16 @@ impl FileSystem for PassthroughFs {
+         let old_inode = self.inodes.get(olddir).ok_or_else(ebadf)?;
+         let new_inode = self.inodes.get(newdir).ok_or_else(ebadf)?;
+ 
++        if self.cfg.snapshot_policy.is_some() {
++            let source = old_inode.snapshot_scope.child(oldname)?;
++            let destination = new_inode.snapshot_scope.child(newname)?;
++            if !source.same_policy(&destination)
++                || (source.namespace_boundary() || destination.namespace_boundary())
++                    && source.path_differs(&destination)
++            {
++                return Err(io::Error::from_raw_os_error(libc::EXDEV));
++            }
++        }
+         let old_file = old_inode.get_file()?;
+         let new_file = new_inode.get_file()?;
+ 
+@@ -2214,6 +2269,12 @@ impl FileSystem for PassthroughFs {
+         let data = self.inodes.get(inode).ok_or_else(ebadf)?;
+         let new_inode = self.inodes.get(newparent).ok_or_else(ebadf)?;
+ 
++        if self.cfg.snapshot_policy.is_some() {
++            let destination = new_inode.snapshot_scope.child(newname)?;
++            if !data.snapshot_scope.same_policy(&destination) || destination.namespace_boundary() {
++                return Err(io::Error::from_raw_os_error(libc::EXDEV));
++            }
++        }
+         let inode_file = data.get_file()?;
+         let newparent_file = new_inode.get_file()?;
+ 
+@@ -2760,6 +2821,7 @@ impl HandleDataFile {
+     fn get(&self) -> io::Result<&'_ RwLock<GuestFile>> {
+         match self {
+             HandleDataFile::File(file) => Ok(file),
++            HandleDataFile::Invalid(err) if err.raw_os_error() == Some(libc::EIO) => Err(io::Error::from_raw_os_error(libc::EIO)),
+             HandleDataFile::Invalid(err) => Err(io::Error::new(
+                 err.kind(),
+                 format!("Handle is invalid because of an error during the preceding migration, which was: {err}"),
+diff --git a/src/passthrough/scoped_snapshot.rs b/src/passthrough/scoped_snapshot.rs
+new file mode 100644
+index 0000000..70b0440
+--- /dev/null
++++ b/src/passthrough/scoped_snapshot.rs
+@@ -0,0 +1,1284 @@
++// Copyright 2026 The Kata Containers Authors
++// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
++
++//! Kata's private control document and per-inode retained identity profile.
++//!
++//! The reserved live namespace is classified at lookup, before any guest cache
++//! can be populated. The operation document supplies the resolved live roots;
++//! it never changes the error policy of ordinary private inodes.
++
++use super::file_handle::{FileHandle, SerializableFileHandle};
++use super::inode_store::{InodeData, InodeIds};
++use super::stat::statx;
++use super::util::{get_path_by_fd, openat, reopen_fd_through_proc};
++use super::{FileOrHandle, MigrationMode, MigrationOnError, PassthroughFs};
++use crate::filesystem::{DirectoryIterator, OpenOptions};
++use crate::read_dir::ReadDir;
++use serde::{Deserialize, Serialize};
++use std::collections::{BTreeMap, BTreeSet};
++use std::convert::TryInto;
++use std::ffi::{CStr, CString};
++use std::fs::File;
++use std::io::{self, Read};
++use std::os::unix::fs::MetadataExt;
++use std::os::unix::io::{AsRawFd, FromRawFd};
++use std::sync::atomic::AtomicU64;
++use std::sync::{Arc, Mutex};
++use std::time::{SystemTime, UNIX_EPOCH};
++
++const MAX_POLICY: u64 = 256 * 1024;
++const MAX_NODES: usize = 1_000_000;
++const MAX_SEARCH: usize = 100_000;
++const MAX_DEPTH: usize = 256;
++
++fn invalid(message: impl Into<String>) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, message.into())
++}
++fn stale() -> io::Error {
++    io::Error::from_raw_os_error(libc::EIO)
++}
++fn now_ms() -> io::Result<u64> {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map_err(|_| invalid("clock precedes Unix epoch"))?
++        .as_millis()
++        .try_into()
++        .map_err(|_| invalid("clock overflow"))
++}
++fn check_deadline(deadline: u64) -> io::Result<()> {
++    if now_ms()? >= deadline {
++        return Err(io::Error::new(
++            io::ErrorKind::TimedOut,
++            "snapshot policy deadline",
++        ));
++    }
++    Ok(())
++}
++fn valid_id(id: &str) -> bool {
++    !id.is_empty()
++        && id.len() <= 128
++        && id != "."
++        && id != ".."
++        && id
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
++}
++
++#[derive(Debug)]
++pub struct Control {
++    pub(crate) directory: File,
++}
++impl Control {
++    pub fn new(directory: File) -> io::Result<Self> {
++        let st = directory.metadata()?;
++        if !st.is_dir() || st.mode() & 0o7777 != 0o700 || st.uid() != unsafe { libc::geteuid() } {
++            return Err(invalid(
++                "snapshot control directory must be owned mode 0700",
++            ));
++        }
++        Ok(Self { directory })
++    }
++    fn load(&self, phase: &str) -> io::Result<Policy> {
++        let mut document = openat(
++            &self.directory,
++            "active.json",
++            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
++        )?;
++        let st = document.metadata()?;
++        let owner = self.directory.metadata()?.uid();
++        if !st.is_file()
++            || st.mode() & 0o7777 != 0o600
++            || st.uid() != owner
++            || st.nlink() != 1
++            || st.len() > MAX_POLICY
++        {
++            return Err(invalid(
++                "snapshot policy must be a bounded owned mode 0600 regular file",
++            ));
++        }
++        let mut bytes = Vec::new();
++        document
++            .by_ref()
++            .take(MAX_POLICY + 1)
++            .read_to_end(&mut bytes)?;
++        if bytes.len() as u64 > MAX_POLICY {
++            return Err(invalid("snapshot policy exceeds limit"));
++        }
++        let policy: Policy = serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
++        policy.validate(phase)?;
++        Ok(policy)
++    }
++}
++
++#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
++#[serde(rename_all = "snake_case")]
++pub(super) enum ResourcePolicy {
++    ExternalLive,
++    Regenerated,
++}
++#[derive(Clone, Debug, Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++struct Resource {
++    id: String,
++    policy: ResourcePolicy,
++    device: u64,
++    inode: u64,
++}
++#[derive(Debug, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Policy {
++    version: u32,
++    phase: String,
++    operation_id: String,
++    activation_id: String,
++    plan_identity: String,
++    deadline_unix_ms: u64,
++    resources: Vec<Resource>,
++}
++impl Policy {
++    fn validate(&self, phase: &str) -> io::Result<()> {
++        if self.version != 1
++            || self.phase != phase
++            || self.operation_id.is_empty()
++            || self.operation_id.len() > 256
++            || self.activation_id.is_empty()
++            || self.activation_id.len() > 256
++            || self.plan_identity.len() != 64
++            || !self.plan_identity.bytes().all(|b| b.is_ascii_hexdigit())
++            || self.resources.len() > 4096
++        {
++            return Err(invalid("invalid snapshot policy"));
++        }
++        let mut ids = BTreeSet::new();
++        for resource in &self.resources {
++            if !valid_id(&resource.id) || !ids.insert(&resource.id) {
++                return Err(invalid("invalid or duplicate live resource"));
++            }
++        }
++        check_deadline(self.deadline_unix_ms)
++    }
++    fn binding(&self) -> BTreeMap<String, ResourcePolicy> {
++        self.resources
++            .iter()
++            .map(|r| (r.id.clone(), r.policy.clone()))
++            .collect()
++    }
++    fn roots(&self, fs: &PassthroughFs) -> io::Result<BTreeMap<String, File>> {
++        let shared = openat(
++            &libc::AT_FDCWD,
++            &fs.cfg.root_dir,
++            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
++        )?;
++        let mut roots = BTreeMap::new();
++        for resource in &self.resources {
++            check_deadline(self.deadline_unix_ms)?;
++            let path = vec![
++                b"passthrough".to_vec(),
++                b"snapshot-live".to_vec(),
++                resource.id.as_bytes().to_vec(),
++            ];
++            let fd = open_components(&shared, &path, true)?;
++            let st = statx(&fd, None)?;
++            if st.st.st_dev != resource.device || st.st.st_ino != resource.inode {
++                return Err(invalid("resolved live root changed"));
++            }
++            roots.insert(resource.id.clone(), fd);
++        }
++        Ok(roots)
++    }
++}
++
++#[derive(Clone, Debug, Default, Deserialize, Serialize)]
++pub(super) struct InodeScope {
++    path: Vec<Vec<u8>>,
++    live: Option<String>,
++    mode: u32,
++    device_node: u64,
++    identity: Option<Identity>,
++    pub(super) stale: bool,
++}
++impl InodeScope {
++    pub(super) fn child(&self, name: &CStr) -> io::Result<Self> {
++        let mut path = self.path.clone();
++        match name.to_bytes() {
++            b"." => {}
++            b".." => {
++                path.pop();
++            }
++            name => {
++                if name.is_empty() || name.contains(&b'/') || path.len() >= MAX_DEPTH {
++                    return Err(invalid("invalid scoped lookup path"));
++                }
++                path.push(name.to_vec());
++            }
++        }
++        Ok(Self::at(path))
++    }
++    fn at(path: Vec<Vec<u8>>) -> Self {
++        let live = if path.len() >= 3 && path[0] == b"passthrough" && path[1] == b"snapshot-live" {
++            Some(String::from_utf8_lossy(&path[2]).into_owned())
++        } else {
++            None
++        };
++        Self {
++            path,
++            live,
++            ..Default::default()
++        }
++    }
++    pub(super) fn path_differs(&self, other: &Self) -> bool {
++        self.path != other.path
++    }
++    pub(super) fn namespace_boundary(&self) -> bool {
++        self.path == [b"passthrough".to_vec()]
++            || self.path == [b"passthrough".to_vec(), b"snapshot-live".to_vec()]
++            || (self.path.len() == 3 && self.live())
++    }
++    pub(super) fn same_policy(&self, other: &Self) -> bool {
++        self.live == other.live
++    }
++    pub(super) fn live(&self) -> bool {
++        self.live.is_some()
++    }
++    pub(super) fn validate_parent(&self, parent: &Self, name: &str) -> io::Result<()> {
++        let name = CString::new(name).map_err(|_| invalid("invalid serialized filename"))?;
++        if !self.same_policy(&parent.child(&name)?) {
++            return Err(invalid("serialized path crosses storage policy"));
++        }
++        Ok(())
++    }
++    pub(super) fn validate_full_path(&self, path: &str) -> io::Result<()> {
++        let mut scope = Self::default();
++        for component in path.split('/') {
++            if component.is_empty() || component == "." || component == ".." {
++                return Err(invalid("invalid serialized full path"));
++            }
++            scope = scope
++                .child(&CString::new(component).map_err(|_| invalid("invalid serialized path"))?)?;
++        }
++        if !self.same_policy(&scope) {
++            return Err(invalid("serialized path crosses storage policy"));
++        }
++        Ok(())
++    }
++    pub(super) fn cache_options(&self, options: &mut OpenOptions, directory: bool) {
++        if self.live() {
++            options.remove(OpenOptions::KEEP_CACHE | OpenOptions::CACHE_DIR);
++            options.set(OpenOptions::DIRECT_IO, !directory);
++        }
++    }
++}
++
++#[derive(Clone, Debug, Deserialize, Serialize)]
++enum Generation {
++    Handle(SerializableFileHandle),
++    Birth { seconds: i64, nanos: u32 },
++}
++#[derive(Clone, Debug, Deserialize, Serialize)]
++struct Identity {
++    device: u64,
++    inode: u64,
++    mode: u32,
++    generation: Generation,
++}
++impl Identity {
++    fn from_fd(fd: &File) -> io::Result<Self> {
++        let st = statx(fd, None)?;
++        let generation = if let Some(handle) = FileHandle::from_fd(fd)? {
++            Generation::Handle((&handle).into())
++        } else if let Some((seconds, nanos)) = st.birth_time {
++            Generation::Birth { seconds, nanos }
++        } else {
++            return Err(invalid(
++                "live inode requires a kernel handle or statx birth time",
++            ));
++        };
++        Ok(Self {
++            device: st.st.st_dev,
++            inode: st.st.st_ino,
++            mode: st.st.st_mode & libc::S_IFMT,
++            generation,
++        })
++    }
++    fn matches(&self, fd: &File) -> io::Result<bool> {
++        let st = statx(fd, None)?;
++        if (self.device, self.inode, self.mode)
++            != (st.st.st_dev, st.st.st_ino, st.st.st_mode & libc::S_IFMT)
++        {
++            return Ok(false);
++        }
++        let current = Self::from_fd(fd)?;
++        Ok(match (&self.generation, current.generation) {
++            (Generation::Handle(a), Generation::Handle(b)) => {
++                a.require_equal_without_mount_id(&b).is_ok()
++            }
++            (
++                Generation::Birth {
++                    seconds: a,
++                    nanos: b,
++                },
++                Generation::Birth {
++                    seconds: c,
++                    nanos: d,
++                },
++            ) => *a == c && *b == d,
++            _ => false,
++        })
++    }
++}
++
++#[derive(Debug, Deserialize, Serialize)]
++pub(super) struct State {
++    plan_identity: String,
++    resources: BTreeMap<String, ResourcePolicy>,
++    pub(super) inodes: BTreeMap<u64, InodeScope>,
++}
++pub(super) struct Restore {
++    state: State,
++    roots: BTreeMap<String, File>,
++    deadline: u64,
++    searched: usize,
++}
++
++fn metadata_supported(mode: u32, rdev: u64, live: bool) -> bool {
++    matches!(mode, libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK)
++        || (!live && (mode == libc::S_IFIFO || (mode == libc::S_IFCHR && rdev == 0)))
++}
++
++pub(super) fn validate_config(cfg: &super::Config) -> io::Result<()> {
++    if cfg.snapshot_policy.is_some()
++        && (cfg.writeback
++            || cfg.allow_mmap
++            || cfg.migration_verify_handles
++            || cfg.migration_mode != MigrationMode::FindPaths
++            || cfg.migration_on_error != MigrationOnError::Abort)
++    {
++        return Err(invalid("scoped snapshots require find-paths, abort, no writeback/shared-direct-mmap/global-handle-verification"));
++    }
++    Ok(())
++}
++
++pub(super) fn capture(fs: &PassthroughFs) -> io::Result<State> {
++    let policy = fs
++        .cfg
++        .snapshot_policy
++        .as_ref()
++        .ok_or_else(|| invalid("missing scoped control"))?
++        .load("capture")?;
++    policy.roots(fs)?;
++    let root = openat(
++        &libc::AT_FDCWD,
++        &fs.cfg.root_dir,
++        libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
++    )?;
++    let root_path = get_path_by_fd(&root, &fs.proc_self_fd).map_err(io::Error::from)?;
++    let root_components: Vec<_> = root_path
++        .to_bytes()
++        .split(|b| *b == b'/')
++        .filter(|p| !p.is_empty())
++        .collect();
++    let binding = policy.binding();
++    let mut scopes = BTreeMap::new();
++    let mut aliases = BTreeMap::new();
++    for inode in fs.inodes.iter() {
++        check_deadline(policy.deadline_unix_ms)?;
++        if scopes.len() >= MAX_NODES {
++            return Err(invalid("too many scoped inodes"));
++        }
++        let mut scope = inode.snapshot_scope.clone();
++        if scope
++            .live
++            .as_ref()
++            .is_some_and(|id| !binding.contains_key(id))
++        {
++            return Err(invalid("looked-up live resource omitted from policy"));
++        }
++        if scope.stale {
++            if !scope.live() {
++                return Err(invalid("private inode marked stale"));
++            }
++        } else {
++            let fd = inode.get_file()?.into_file()?;
++            let st = statx(&fd, None)?;
++            scope.mode = st.st.st_mode & libc::S_IFMT;
++            scope.device_node = st.st.st_rdev;
++            if !metadata_supported(scope.mode, st.st.st_rdev, scope.live()) {
++                return Err(invalid("unsupported scoped inode type"));
++            }
++            if let Some(other) = aliases.insert((st.st.st_dev, st.st.st_ino), scope.live.clone()) {
++                if other != scope.live {
++                    return Err(invalid("inode aliases cross storage policies"));
++                }
++            }
++            if st.st.st_nlink == 0 {
++                if !scope.live() {
++                    return Err(invalid("private unlinked inode cannot be captured"));
++                }
++                scope.stale = true;
++            } else {
++                let path = get_path_by_fd(&fd, &fs.proc_self_fd).map_err(io::Error::from)?;
++                let components: Vec<_> = path
++                    .to_bytes()
++                    .split(|b| *b == b'/')
++                    .filter(|p| !p.is_empty())
++                    .collect();
++                let relative = components
++                    .strip_prefix(root_components.as_slice())
++                    .ok_or_else(|| invalid("scoped inode left shared tree"))?;
++                let current = InodeScope::at(relative.iter().map(|s| s.to_vec()).collect());
++                if !current.same_policy(&scope) {
++                    return Err(invalid("inode moved across storage policies"));
++                }
++                scope.path = current.path;
++                if scope.live() && scope.mode != libc::S_IFDIR {
++                    scope.identity = Some(Identity::from_fd(&fd)?);
++                }
++            }
++        }
++        scopes.insert(inode.inode, scope);
++    }
++    Ok(State {
++        plan_identity: policy.plan_identity.clone(),
++        resources: policy.binding(),
++        inodes: scopes,
++    })
++}
++
++pub(super) fn begin_restore(fs: &PassthroughFs, state: State) -> io::Result<()> {
++    let policy = fs
++        .cfg
++        .snapshot_policy
++        .as_ref()
++        .ok_or_else(|| invalid("scoped state requires scoped control"))?
++        .load("restore")?;
++    if state.plan_identity != policy.plan_identity
++        || state.resources != policy.binding()
++        || state.inodes.len() > MAX_NODES
++    {
++        return Err(invalid("scoped state and resolved policy differ"));
++    }
++    for (id, scope) in &state.inodes {
++        if *id == 0
++            || (*id == crate::fuse::ROOT_ID
++                && (!scope.path.is_empty() || scope.live() || scope.mode != libc::S_IFDIR))
++            || !metadata_supported(scope.mode, scope.device_node, scope.live())
++            || scope.path.len() > MAX_DEPTH
++            || scope.path.iter().any(|p| {
++                p.is_empty() || p == b"." || p == b".." || p.contains(&b'/') || p.contains(&0)
++            })
++            || !InodeScope::at(scope.path.clone()).same_policy(scope)
++            || scope
++                .live
++                .as_ref()
++                .is_some_and(|r| !state.resources.contains_key(r))
++            || (scope.stale && !scope.live())
++            || (scope.live()
++                && scope.mode != libc::S_IFDIR
++                && !scope.stale
++                && scope.identity.is_none())
++        {
++            return Err(invalid("invalid scoped inode record"));
++        }
++    }
++    let roots = policy.roots(fs)?;
++    *fs.snapshot_restore.lock().unwrap() = Some(Restore {
++        state,
++        roots,
++        deadline: policy.deadline_unix_ms,
++        searched: 0,
++    });
++    Ok(())
++}
++
++pub(super) fn restored_scope(fs: &PassthroughFs, id: u64) -> InodeScope {
++    fs.snapshot_restore
++        .lock()
++        .unwrap()
++        .as_ref()
++        .and_then(|r| r.state.inodes.get(&id))
++        .cloned()
++        .unwrap_or_default()
++}
++pub(super) fn validate_private(fs: &PassthroughFs, inode: &InodeData) -> io::Result<()> {
++    if fs.cfg.snapshot_policy.is_some() && !inode.snapshot_scope.live() {
++        if inode.snapshot_scope.mode != inode.mode & libc::S_IFMT {
++            return Err(invalid("private restored inode changed type"));
++        }
++        if inode.snapshot_scope.mode == libc::S_IFCHR
++            && statx(&inode.get_file()?, None)?.st.st_rdev != 0
++        {
++            return Err(invalid("private whiteout restored as a host device"));
++        }
++    }
++    Ok(())
++}
++
++fn open_name(dir: &File, name: &CStr, flags: i32) -> io::Result<File> {
++    let fd = crate::oslib::openat(dir, name, flags, None)?;
++    // The successful open transferred ownership of this new descriptor.
++    Ok(unsafe { File::from_raw_fd(fd) })
++}
++fn open_components(root: &File, components: &[Vec<u8>], directory: bool) -> io::Result<File> {
++    let mut fd = root.try_clone()?;
++    for (i, component) in components.iter().enumerate() {
++        let name = CString::new(component.as_slice()).map_err(|_| invalid("NUL path component"))?;
++        fd = open_name(
++            &fd,
++            name.as_c_str(),
++            libc::O_PATH
++                | libc::O_NOFOLLOW
++                | libc::O_CLOEXEC
++                | if i + 1 < components.len() || directory {
++                    libc::O_DIRECTORY
++                } else {
++                    0
++                },
++        )?;
++    }
++    Ok(fd)
++}
++fn missing(error: &io::Error) -> bool {
++    matches!(
++        error.raw_os_error(),
++        Some(libc::ENOENT) | Some(libc::ENOTDIR)
++    )
++}
++
++pub(super) fn restore_inode(
++    fs: &PassthroughFs,
++    id: u64,
++    refcount: u64,
++) -> io::Result<Option<InodeData>> {
++    let mut guard = fs.snapshot_restore.lock().unwrap();
++    let Some(restore) = guard.as_mut() else {
++        return Ok(None);
++    };
++    check_deadline(restore.deadline)?;
++    let mut scope = restore
++        .state
++        .inodes
++        .get(&id)
++        .ok_or_else(|| invalid("missing scoped inode record"))?
++        .clone();
++    let Some(resource) = &scope.live else {
++        return Ok(None);
++    };
++    let root = restore
++        .roots
++        .get(resource)
++        .ok_or_else(|| invalid("unknown live resource"))?;
++    let directory = scope.mode == libc::S_IFDIR;
++    let mut file = None;
++    if !scope.stale {
++        match open_components(root, &scope.path[3..], directory) {
++            Ok(fd) => {
++                if directory
++                    || scope
++                        .identity
++                        .as_ref()
++                        .ok_or_else(|| invalid("missing original identity"))?
++                        .matches(&fd)?
++                {
++                    file = Some(fd);
++                }
++            }
++            Err(err) if missing(&err) => {}
++            Err(err) => return Err(err),
++        }
++        // Only a non-directory inode can have a retained identity to search for.
++        // The search never leaves this resolved resource or follows a symlink.
++        if file.is_none() && !directory {
++            file = search(
++                fs,
++                root,
++                scope
++                    .identity
++                    .as_ref()
++                    .ok_or_else(|| invalid("missing original identity"))?,
++                restore.deadline,
++                &mut restore.searched,
++            )?;
++        }
++    }
++    let (file_or_handle, ids, mode) = if let Some(fd) = file {
++        let st = statx(&fd, None)?;
++        (
++            FileOrHandle::File(fs.guest_fds.allocate(fd)?),
++            InodeIds {
++                ino: st.st.st_ino,
++                dev: st.st.st_dev,
++                mnt_id: st.mnt_id,
++            },
++            st.st.st_mode,
++        )
++    } else {
++        scope.stale = true;
++        (
++            FileOrHandle::Invalid(Arc::new(stale())),
++            InodeIds::default(),
++            scope.mode,
++        )
++    };
++    Ok(Some(InodeData {
++        inode: id,
++        file_or_handle,
++        refcount: AtomicU64::new(refcount),
++        ids,
++        mode,
++        migration_info: Mutex::new(None),
++        snapshot_scope: scope,
++    }))
++}
++
++fn search(
++    fs: &PassthroughFs,
++    root: &File,
++    identity: &Identity,
++    deadline: u64,
++    visited: &mut usize,
++) -> io::Result<Option<File>> {
++    let mount = statx(root, None)?.mnt_id;
++    if mount == 0 {
++        return Err(invalid("resource search requires mount identity"));
++    }
++    let mut dirs = vec![(root.try_clone()?, 0usize)];
++    let mut buffer = vec![0u8; 32 * 1024];
++    while let Some((path_fd, depth)) = dirs.pop() {
++        check_deadline(deadline)?;
++        let dir = reopen_fd_through_proc(
++            &path_fd,
++            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
++            &fs.proc_self_fd,
++        )?;
++        loop {
++            // This fresh directory FD is owned only by this search.
++            let mut entries = unsafe { ReadDir::new_no_seek(&dir, buffer.as_mut_slice())? };
++            if entries.remaining() == 0 {
++                break;
++            }
++            while let Some(entry) = entries.next() {
++                check_deadline(deadline)?;
++                if entry.name.to_bytes() == b"." || entry.name.to_bytes() == b".." {
++                    continue;
++                }
++                *visited += 1;
++                if *visited > MAX_SEARCH {
++                    return Err(invalid("live identity search exceeds node limit"));
++                }
++                let fd = match open_name(
++                    &dir,
++                    entry.name,
++                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
++                ) {
++                    Ok(fd) => fd,
++                    Err(err) if missing(&err) => continue,
++                    Err(err) => return Err(err),
++                };
++                let st = statx(&fd, None)?;
++                if st.mnt_id != mount {
++                    return Err(invalid(
++                        "nested mounts are unsupported in live identity search",
++                    ));
++                }
++                if st.st.st_dev == identity.device
++                    && st.st.st_ino == identity.inode
++                    && identity.matches(&fd)?
++                {
++                    return Ok(Some(fd));
++                }
++                if st.st.st_mode & libc::S_IFMT == libc::S_IFDIR {
++                    if depth + 1 >= MAX_DEPTH {
++                        return Err(invalid("live identity search exceeds depth limit"));
++                    }
++                    dirs.push((fd, depth + 1));
++                }
++            }
++        }
++    }
++    Ok(None)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::filesystem::{
++        Context, FileSystem, FsOptions, SerializableFileSystem, ZeroCopyWriter,
++    };
++    use crate::passthrough::{Config, PassthroughFs};
++    use std::ffi::CString;
++    use std::fs;
++    use std::io::{Seek, SeekFrom};
++    use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
++    use std::sync::atomic::AtomicBool;
++    use std::sync::Arc;
++    use vmm_sys_util::tempdir::TempDir;
++    use vmm_sys_util::tempfile::TempFile;
++
++    struct Output(Vec<u8>);
++    impl ZeroCopyWriter for Output {
++        fn read_from_file_at(
++            &mut self,
++            file: &File,
++            count: usize,
++            off: u64,
++            _: Option<crate::oslib::ReadvFlags>,
++        ) -> io::Result<usize> {
++            let mut bytes = vec![0; count];
++            let read = file.read_at(&mut bytes, off)?;
++            self.0.extend_from_slice(&bytes[..read]);
++            Ok(read)
++        }
++    }
++
++    fn context() -> Context {
++        Context {
++            uid: crate::soft_idmap::GuestUid::from(0u32),
++            gid: crate::soft_idmap::GuestGid::from(0u32),
++            pid: 0,
++        }
++    }
++    fn node(fs: &PassthroughFs, path: &str) -> u64 {
++        path.split('/').fold(1, |parent, name| {
++            fs.lookup(context(), parent, &CString::new(name).unwrap())
++                .unwrap()
++                .inode
++        })
++    }
++
++    fn filesystem(root: &std::path::Path, control: &std::path::Path, phase: &str) -> PassthroughFs {
++        fs::set_permissions(control, fs::Permissions::from_mode(0o700)).unwrap();
++        let metadata = fs::metadata(root.join("passthrough/snapshot-live/state")).unwrap();
++        let deadline = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .unwrap()
++            .as_millis() as u64
++            + 30_000;
++        let policy = serde_json::json!({"version":1,"phase":phase,"operation_id":format!("{phase}-1"),"activation_id":"activation-1",
++            "plan_identity":"a".repeat(64),"deadline_unix_ms":deadline,
++            "resources":[{"id":"state","policy":"external_live","device":metadata.dev(),"inode":metadata.ino()}]});
++        fs::write(
++            control.join("active.json"),
++            serde_json::to_vec(&policy).unwrap(),
++        )
++        .unwrap();
++        fs::set_permissions(
++            control.join("active.json"),
++            fs::Permissions::from_mode(0o600),
++        )
++        .unwrap();
++        let fs = PassthroughFs::new(Config {
++            root_dir: root.to_str().unwrap().into(),
++            snapshot_policy: Some(Arc::new(
++                Control::new(File::open(control).unwrap()).unwrap(),
++            )),
++            ..Default::default()
++        })
++        .unwrap();
++        fs.init(FsOptions::empty()).unwrap();
++        fs
++    }
++
++    #[test]
++    fn scoped_snapshot_replaced_live_file_keeps_old_handle_invalid() {
++        let tree = TempDir::new().unwrap();
++        let control = TempDir::new().unwrap();
++        let live = tree.as_path().join("passthrough/snapshot-live/state");
++        fs::create_dir_all(&live).unwrap();
++        fs::write(live.join("file"), b"original").unwrap();
++        let source = filesystem(tree.as_path(), control.as_path(), "capture");
++        let inode = node(&source, "passthrough/snapshot-live/state/file");
++        let handle = source
++            .open(context(), inode, false, libc::O_RDONLY as u32)
++            .unwrap()
++            .0
++            .unwrap();
++        let state = TempFile::new().unwrap();
++        source.prepare_serialization(Arc::new(AtomicBool::new(false)));
++        source
++            .serialize(state.as_file().try_clone().unwrap())
++            .unwrap();
++        drop(source);
++        fs::write(live.join("replacement"), b"replaced").unwrap();
++        fs::rename(live.join("replacement"), live.join("file")).unwrap();
++        let target = filesystem(tree.as_path(), control.as_path(), "restore");
++        let mut input = state.as_file().try_clone().unwrap();
++        input.seek(SeekFrom::Start(0)).unwrap();
++        target.deserialize_and_apply(input).unwrap();
++        let mut output = Output(Vec::new());
++        assert!(
++            target
++                .read(context(), inode, handle, &mut output, 8, 0, None, 0)
++                .is_err(),
++            "old retained live handle silently rebound to replacement: {:?}",
++            output.0
++        );
++        let fresh = node(&target, "passthrough/snapshot-live/state/file");
++        assert_ne!(fresh, inode);
++    }
++    fn capture_state(fs: &PassthroughFs) -> TempFile {
++        let state = TempFile::new().unwrap();
++        fs.prepare_serialization(Arc::new(AtomicBool::new(false)));
++        fs.serialize(state.as_file().try_clone().unwrap()).unwrap();
++        state
++    }
++    fn apply_state(fs: &PassthroughFs, state: &TempFile) -> io::Result<()> {
++        let mut input = state.as_file().try_clone().unwrap();
++        input.seek(SeekFrom::Start(0)).unwrap();
++        fs.deserialize_and_apply(input)
++    }
++    fn read_handle(fs: &PassthroughFs, inode: u64, handle: u64) -> io::Result<Vec<u8>> {
++        let mut output = Output(Vec::new());
++        fs.read(context(), inode, handle, &mut output, 64, 0, None, 0)?;
++        Ok(output.0)
++    }
++    fn open_handle(fs: &PassthroughFs, inode: u64) -> u64 {
++        fs.open(context(), inode, false, libc::O_RDONLY as u32)
++            .unwrap()
++            .0
++            .unwrap()
++    }
++    fn fixture() -> (TempDir, TempDir, std::path::PathBuf) {
++        let tree = TempDir::new().unwrap();
++        let control = TempDir::new().unwrap();
++        let live = tree.as_path().join("passthrough/snapshot-live/state");
++        fs::create_dir_all(&live).unwrap();
++        fs::write(live.join("file"), b"original").unwrap();
++        (tree, control, live)
++    }
++    fn alter_policy(control: &std::path::Path, change: impl FnOnce(&mut serde_json::Value)) {
++        let file = control.join("active.json");
++        let mut policy: serde_json::Value =
++            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
++        change(&mut policy);
++        fs::write(file, serde_json::to_vec(&policy).unwrap()).unwrap();
++    }
++
++    #[test]
++    fn scoped_snapshot_stale_live_handle_stays_eio_after_another_snapshot() {
++        let (tree, control, live) = fixture();
++        let source = filesystem(tree.as_path(), control.as_path(), "capture");
++        let inode = node(&source, "passthrough/snapshot-live/state/file");
++        let handle = open_handle(&source, inode);
++        let first = capture_state(&source);
++        drop(source);
++        fs::remove_file(live.join("file")).unwrap();
++        let target = filesystem(tree.as_path(), control.as_path(), "restore");
++        apply_state(&target, &first).unwrap();
++        assert_eq!(
++            read_handle(&target, inode, handle)
++                .unwrap_err()
++                .raw_os_error(),
++            Some(libc::EIO)
++        );
++        fs::write(live.join("file"), b"later").unwrap();
++        alter_policy(control.as_path(), |p| p["phase"] = "capture".into());
++        let second = capture_state(&target);
++        drop(target);
++        let target = filesystem(tree.as_path(), control.as_path(), "restore");
++        apply_state(&target, &second).unwrap();
++        assert_eq!(
++            read_handle(&target, inode, handle)
++                .unwrap_err()
++                .raw_os_error(),
++            Some(libc::EIO)
++        );
++        assert_ne!(node(&target, "passthrough/snapshot-live/state/file"), inode);
++    }
++
++    #[test]
++    fn scoped_snapshot_live_same_inode_writes_and_renames_remain_readable() {
++        for rename in [false, true] {
++            let (tree, control, live) = fixture();
++            let source = filesystem(tree.as_path(), control.as_path(), "capture");
++            let inode = node(&source, "passthrough/snapshot-live/state/file");
++            let handle = open_handle(&source, inode);
++            let state = capture_state(&source);
++            drop(source);
++            if rename {
++                fs::rename(live.join("file"), live.join("renamed")).unwrap();
++            }
++            fs::write(
++                live.join(if rename { "renamed" } else { "file" }),
++                b"current",
++            )
++            .unwrap();
++            let target = filesystem(tree.as_path(), control.as_path(), "restore");
++            apply_state(&target, &state).unwrap();
++            assert_eq!(read_handle(&target, inode, handle).unwrap(), b"current");
++        }
++    }
++
++    #[test]
++    fn scoped_snapshot_regenerated_root_rebinds_directory_but_keeps_old_file_eio() {
++        let (tree, control, live) = fixture();
++        let source = filesystem(tree.as_path(), control.as_path(), "capture");
++        alter_policy(control.as_path(), |p| {
++            p["resources"][0]["policy"] = "regenerated".into()
++        });
++        let directory = node(&source, "passthrough/snapshot-live/state");
++        let inode = node(&source, "passthrough/snapshot-live/state/file");
++        let handle = open_handle(&source, inode);
++        let state = capture_state(&source);
++        drop(source);
++        fs::rename(&live, tree.as_path().join("old-activation")).unwrap();
++        fs::create_dir(&live).unwrap();
++        fs::write(live.join("file"), b"current activation").unwrap();
++        let target = filesystem(tree.as_path(), control.as_path(), "restore");
++        alter_policy(control.as_path(), |p| {
++            p["resources"][0]["policy"] = "regenerated".into()
++        });
++        apply_state(&target, &state).unwrap();
++        assert!(target.getattr(context(), directory, None).is_ok());
++        assert_eq!(
++            read_handle(&target, inode, handle)
++                .unwrap_err()
++                .raw_os_error(),
++            Some(libc::EIO)
++        );
++        let fresh = node(&target, "passthrough/snapshot-live/state/file");
++        assert_ne!(fresh, inode);
++        assert_eq!(
++            read_handle(&target, fresh, open_handle(&target, fresh)).unwrap(),
++            b"current activation"
++        );
++    }
++
++    #[test]
++    fn scoped_snapshot_private_rebuild_is_allowed_but_missing_or_unlinked_is_fatal() {
++        for missing in [false, true] {
++            let (tree, control, _) = fixture();
++            let private = tree.as_path().join("private");
++            fs::write(&private, b"captured private").unwrap();
++            let source = filesystem(tree.as_path(), control.as_path(), "capture");
++            let inode = node(&source, "private");
++            let handle = open_handle(&source, inode);
++            let state = capture_state(&source);
++            drop(source);
++            fs::remove_file(&private).unwrap();
++            if !missing {
++                fs::write(&private, b"captured private").unwrap();
++            }
++            let target = filesystem(tree.as_path(), control.as_path(), "restore");
++            let result = apply_state(&target, &state);
++            if missing {
++                assert!(result.is_err());
++            } else {
++                result.unwrap();
++                assert_eq!(
++                    read_handle(&target, inode, handle).unwrap(),
++                    b"captured private"
++                );
++            }
++        }
++        let (tree, control, _) = fixture();
++        let private = tree.as_path().join("private");
++        fs::write(&private, b"private").unwrap();
++        let source = filesystem(tree.as_path(), control.as_path(), "capture");
++        let inode = node(&source, "private");
++        let _handle = open_handle(&source, inode);
++        fs::remove_file(private).unwrap();
++        source.prepare_serialization(Arc::new(AtomicBool::new(false)));
++        let output = TempFile::new().unwrap();
++        assert!(source
++            .serialize(output.as_file().try_clone().unwrap())
++            .is_err());
++        assert_eq!(output.as_file().metadata().unwrap().len(), 0);
++    }
++
++    #[test]
++    fn scoped_snapshot_lookup_and_create_use_live_cache_profile() {
++        use crate::filesystem::{Extensions, OpenOptions};
++        let (tree, control, _) = fixture();
++        fs::write(tree.as_path().join("private"), b"private").unwrap();
++        let source = filesystem(tree.as_path(), control.as_path(), "capture");
++        let parent = node(&source, "passthrough/snapshot-live/state");
++        let entry = source
++            .lookup(context(), parent, &CString::new("file").unwrap())
++            .unwrap();
++        assert_eq!(entry.entry_timeout, std::time::Duration::ZERO);
++        assert_eq!(entry.attr_timeout, std::time::Duration::ZERO);
++        let (_, options) = source
++            .open(context(), entry.inode, false, libc::O_RDONLY as u32)
++            .unwrap();
++        assert!(options.contains(OpenOptions::DIRECT_IO));
++        assert!(!options.intersects(OpenOptions::KEEP_CACHE | OpenOptions::CACHE_DIR));
++        let (_, _, options) = source
++            .create(
++                context(),
++                parent,
++                &CString::new("new").unwrap(),
++                0o600,
++                false,
++                (libc::O_RDWR | libc::O_CREAT) as u32,
++                0,
++                Extensions::default(),
++            )
++            .unwrap();
++        assert!(options.contains(OpenOptions::DIRECT_IO));
++        let private = node(&source, "private");
++        let (_, options) = source
++            .open(context(), private, false, libc::O_RDONLY as u32)
++            .unwrap();
++        assert!(!options.contains(OpenOptions::DIRECT_IO));
++    }
++
++    #[test]
++    fn scoped_snapshot_policy_identity_deadline_and_profile_are_strict() {
++        for case in ["expired", "omitted", "identity", "phase", "document-mode"] {
++            let (tree, control, _) = fixture();
++            let source = filesystem(tree.as_path(), control.as_path(), "capture");
++            node(&source, "passthrough/snapshot-live/state/file");
++            let state = capture_state(&source);
++            drop(source);
++            let target = filesystem(tree.as_path(), control.as_path(), "restore");
++            alter_policy(control.as_path(), |p| match case {
++                "expired" => p["deadline_unix_ms"] = 1u64.into(),
++                "omitted" => p["resources"] = serde_json::json!([]),
++                "identity" => p["resources"][0]["inode"] = 0u64.into(),
++                "phase" => p["phase"] = "capture".into(),
++                _ => {}
++            });
++            if case == "document-mode" {
++                fs::set_permissions(
++                    control.as_path().join("active.json"),
++                    fs::Permissions::from_mode(0o644),
++                )
++                .unwrap();
++            }
++            assert!(apply_state(&target, &state).is_err(), "accepted {case}");
++        }
++        let (tree, control, _) = fixture();
++        let plain = PassthroughFs::new(Config {
++            root_dir: tree.as_path().to_str().unwrap().into(),
++            ..Default::default()
++        })
++        .unwrap();
++        plain.init(FsOptions::empty()).unwrap();
++        let old = capture_state(&plain);
++        let scoped = filesystem(tree.as_path(), control.as_path(), "restore");
++        assert!(apply_state(&scoped, &old).is_err());
++        let candidate = filesystem(tree.as_path(), control.as_path(), "capture");
++        let new = capture_state(&candidate);
++        assert!(apply_state(&plain, &new).is_err());
++    }
++
++    #[test]
++    fn scoped_snapshot_cross_policy_alias_and_private_special_are_rejected() {
++        let (tree, control, live) = fixture();
++        fs::hard_link(live.join("file"), tree.as_path().join("alias")).unwrap();
++        let source = filesystem(tree.as_path(), control.as_path(), "capture");
++        node(&source, "passthrough/snapshot-live/state/file");
++        assert!(source
++            .lookup(context(), 1, &CString::new("alias").unwrap())
++            .is_err());
++        let socket_parent = File::open(tree.as_path()).unwrap();
++        let _socket = std::os::unix::net::UnixListener::bind(format!(
++            "/proc/self/fd/{}/socket",
++            socket_parent.as_raw_fd()
++        ))
++        .unwrap();
++        node(&source, "socket");
++        source.prepare_serialization(Arc::new(AtomicBool::new(false)));
++        let output = TempFile::new().unwrap();
++        assert!(source
++            .serialize(output.as_file().try_clone().unwrap())
++            .is_err());
++        assert_eq!(output.as_file().metadata().unwrap().len(), 0);
++    }
++    #[test]
++    fn scoped_snapshot_link_rejection_has_no_side_effect_and_same_scope_works() {
++        let (tree, control, live) = fixture();
++        let source = filesystem(tree.as_path(), control.as_path(), "capture");
++        let inode = node(&source, "passthrough/snapshot-live/state/file");
++        assert!(source
++            .link(context(), inode, 1, &CString::new("escaped").unwrap())
++            .is_err());
++        assert!(
++            !tree.as_path().join("escaped").exists(),
++            "failed link left a cross-policy alias"
++        );
++        let parent = node(&source, "passthrough/snapshot-live/state");
++        source
++            .link(context(), inode, parent, &CString::new("alias").unwrap())
++            .unwrap();
++        assert_eq!(
++            fs::metadata(live.join("file")).unwrap().ino(),
++            fs::metadata(live.join("alias")).unwrap().ino()
++        );
++    }
++
++    #[test]
++    fn scoped_snapshot_rename_rejects_cross_policy_and_namespace_without_mutation() {
++        for flags in [0, libc::RENAME_EXCHANGE] {
++            let (tree, control, live) = fixture();
++            fs::write(tree.as_path().join("private"), b"private").unwrap();
++            let source = filesystem(tree.as_path(), control.as_path(), "capture");
++            let parent = node(&source, "passthrough/snapshot-live/state");
++            assert!(source
++                .rename(
++                    context(),
++                    parent,
++                    &CString::new("file").unwrap(),
++                    1,
++                    &CString::new("private").unwrap(),
++                    flags
++                )
++                .is_err());
++            assert_eq!(fs::read(live.join("file")).unwrap(), b"original");
++            assert_eq!(
++                fs::read(tree.as_path().join("private")).unwrap(),
++                b"private"
++            );
++            source
++                .rename(
++                    context(),
++                    parent,
++                    &CString::new("file").unwrap(),
++                    parent,
++                    &CString::new("renamed").unwrap(),
++                    0,
++                )
++                .unwrap();
++            assert_eq!(fs::read(live.join("renamed")).unwrap(), b"original");
++        }
++        let (tree, control, _) = fixture();
++        let source = filesystem(tree.as_path(), control.as_path(), "capture");
++        let parent = node(&source, "passthrough");
++        assert!(source
++            .rename(
++                context(),
++                parent,
++                &CString::new("snapshot-live").unwrap(),
++                parent,
++                &CString::new("renamed").unwrap(),
++                0
++            )
++            .is_err());
++        assert!(tree
++            .as_path()
++            .join("passthrough/snapshot-live/state/file")
++            .exists());
++    }
++
++    #[test]
++    fn scoped_snapshot_atomic_inode_reuse_rejects_conflicting_policy() {
++        let (tree, control, _) = fixture();
++        let source = filesystem(tree.as_path(), control.as_path(), "capture");
++        let inode = node(&source, "passthrough/snapshot-live/state/file");
++        let original = source.inodes.get(inode).unwrap();
++        let candidate = InodeData {
++            inode: source
++                .next_inode
++                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
++            file_or_handle: match &original.file_or_handle {
++                FileOrHandle::Handle(handle) => {
++                    FileOrHandle::Handle(source.make_file_handle_openable(handle.inner()).unwrap())
++                }
++                _ => FileOrHandle::File(
++                    source
++                        .guest_fds
++                        .allocate(original.get_file().unwrap().into_file().unwrap())
++                        .unwrap(),
++                ),
++            },
++            refcount: AtomicU64::new(1),
++            ids: original.ids,
++            mode: original.mode,
++            migration_info: Mutex::new(None),
++            snapshot_scope: InodeScope::at(vec![b"private".to_vec()]),
++        };
++        assert!(source.inodes.get_or_insert(candidate).is_err());
++    }
++
++    #[test]
++    fn scoped_snapshot_private_fifo_metadata_transfers_without_opening_host_fifo() {
++        let (tree, control, _) = fixture();
++        let path = tree.as_path().join("fifo");
++        let name = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
++        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
++        let source = filesystem(tree.as_path(), control.as_path(), "capture");
++        let inode = node(&source, "fifo");
++        assert!(source
++            .open(context(), inode, false, libc::O_RDONLY as u32)
++            .is_err());
++        let state = capture_state(&source);
++        drop(source);
++        fs::remove_file(&path).unwrap();
++        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
++        let target = filesystem(tree.as_path(), control.as_path(), "restore");
++        apply_state(&target, &state).unwrap();
++        let (attr, _) = target.getattr(context(), inode, None).unwrap();
++        assert_eq!(attr.mode & libc::S_IFMT, libc::S_IFIFO);
++        assert!(target
++            .open(context(), inode, false, libc::O_RDONLY as u32)
++            .is_err());
++    }
++
++    #[test]
++    fn scoped_snapshot_private_whiteout_metadata_policy_excludes_other_devices() {
++        assert!(metadata_supported(libc::S_IFIFO, 0, false));
++        assert!(metadata_supported(libc::S_IFCHR, 0, false));
++        assert!(!metadata_supported(libc::S_IFCHR, 1, false));
++        assert!(!metadata_supported(libc::S_IFBLK, 0, false));
++        assert!(!metadata_supported(libc::S_IFSOCK, 0, false));
++        assert!(!metadata_supported(libc::S_IFIFO, 0, true));
++    }
++
++    #[test]
++    fn scoped_snapshot_prepared_private_path_cannot_use_unlooked_up_live_alias() {
++        use super::super::device_state::preserialization::InodeMigrationInfo;
++        let (tree, control, live) = fixture();
++        let private = tree.as_path().join("private");
++        fs::write(&private, b"private").unwrap();
++        fs::hard_link(&private, live.join("alias")).unwrap();
++        let source = filesystem(tree.as_path(), control.as_path(), "capture");
++        let inode = node(&source, "private");
++        let parent = node(&source, "passthrough/snapshot-live/state");
++        source.prepare_serialization(Arc::new(AtomicBool::new(false)));
++        let data = source.inodes.get(inode).unwrap();
++        // The upstream find-paths fallback can select an alternative hardlink
++        // without a guest lookup. Reproduce that prepared path deterministically.
++        *data.migration_info.lock().unwrap() = Some(
++            InodeMigrationInfo::new(
++                &source.cfg,
++                source.inodes.get_strong(parent).unwrap(),
++                &CString::new("alias").unwrap(),
++                &data.file_or_handle,
++            )
++            .unwrap(),
++        );
++        let output = TempFile::new().unwrap();
++        assert!(source
++            .serialize(output.as_file().try_clone().unwrap())
++            .is_err());
++        assert_eq!(output.as_file().metadata().unwrap().len(), 0);
++    }
++
++    #[test]
++    fn scoped_snapshot_failed_capture_drops_prepared_parent_references() {
++        let (tree, control, _) = fixture();
++        let directory = tree.as_path().join("private");
++        fs::create_dir(&directory).unwrap();
++        let path = directory.join("file");
++        fs::write(&path, b"private").unwrap();
++        let source = filesystem(tree.as_path(), control.as_path(), "capture");
++        let parent = node(&source, "private");
++        source
++            .lookup(context(), parent, &CString::new("file").unwrap())
++            .unwrap();
++        let weak = Arc::downgrade(&source.inodes.get(parent).unwrap());
++        source.prepare_serialization(Arc::new(AtomicBool::new(false)));
++        fs::remove_file(path).unwrap();
++        let output = TempFile::new().unwrap();
++        assert!(source
++            .serialize(output.as_file().try_clone().unwrap())
++            .is_err());
++        // The source remains alive after a rejected checkpoint. FORGET must
++        // release this directory without waiting for another capture or destroy.
++        source.forget(context(), parent, 1);
++        assert!(
++            weak.upgrade().is_none(),
++            "rejected capture retained a forgotten parent and its FD"
++        );
++    }
++}
+diff --git a/src/passthrough/stat.rs b/src/passthrough/stat.rs
+index 08d05a2..08e846f 100644
+--- a/src/passthrough/stat.rs
++++ b/src/passthrough/stat.rs
+@@ -18,6 +18,7 @@ pub type MountId = u64;
+ pub struct StatExt {
+     pub st: libc::stat64,
+     pub mnt_id: MountId,
++    pub birth_time: Option<(i64, u32)>,
+ }
+ 
+ /*
+@@ -123,7 +124,7 @@ pub fn statx(dir: &impl AsRawFd, path: Option<&CStr>) -> io::Result<StatExt> {
+             dir.as_raw_fd(),
+             path.as_ptr(),
+             libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+-            STATX_BASIC_STATS | STATX_MNT_ID,
++            STATX_BASIC_STATS | STATX_MNT_ID | 0x0800,
+             stx_ui.as_mut_ptr(),
+         )
+     };
+@@ -144,6 +145,8 @@ pub fn statx(dir: &impl AsRawFd, path: Option<&CStr>) -> io::Result<StatExt> {
+                 .stat64()
+                 .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOSYS))?,
+             mnt_id,
++            birth_time: (stx.stx_mask & 0x0800 != 0)
++                .then_some((stx.stx_btime.tv_sec, stx.stx_btime.tv_nsec)),
+         })
+     } else {
+         Err(io::Error::last_os_error())

@@ -1,0 +1,642 @@
+// Copyright (c) 2026 The Kata Containers Authors
+//
+// SPDX-License-Identifier: Apache-2.0
+
+use std::{
+    convert::TryInto,
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result};
+use common::{
+    error::Error,
+    snapshot::{
+        operation::{
+            AdmissionRejected, OperationFence, OperationGate, OperationIdentity, OperationJournal,
+            OperationKind, Outcome, Phase,
+        },
+        SnapshotOutcomeUnknown, SourceDisposition,
+    },
+    types::{CheckpointSandboxRequest, SandboxResponse},
+    CheckpointContext, CheckpointRestoreRuntime,
+};
+use tokio::time::Instant;
+
+const CLEANUP_BUDGET: Duration = Duration::from_secs(20);
+
+pub(crate) async fn restore(
+    runtime: CheckpointRestoreRuntime,
+    gate: Arc<OperationGate>,
+    journal_io: Arc<tokio::sync::Semaphore>,
+    request: common::types::RestoreSandboxRequest,
+    deadline: Instant,
+) -> Result<SandboxResponse> {
+    let identity = OperationIdentity::restore(&request)?;
+    let plan_path = request
+        .validate()?
+        .storage_plan
+        .context("restore requires storage-plan")?;
+    let permit = tokio::time::timeout_at(deadline, journal_io.clone().acquire_owned()).await??;
+    let fence = gate.begin(&identity.operation_id, deadline).await?;
+    let handle = tokio::runtime::Handle::current();
+    let worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        handle.block_on(async move {
+            let input_root = Path::new(&plan_path)
+                .parent()
+                .context("storage plan has no parent")?;
+            let mut journal = OperationJournal::open(input_root, &identity.sandbox_id)?;
+            let end = unix_ms()?
+                .checked_add(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .try_into()?,
+                )
+                .context("restore deadline overflow")?;
+            let tasks: Vec<_> = request
+                .tasks
+                .iter()
+                .map(|task| task.task_id.clone())
+                .collect();
+            let record = match journal.admit(identity, Path::new(&plan_path), &tasks, end) {
+                Ok(record) => record,
+                Err(error) if error.is::<AdmissionRejected>() => {
+                    fence.reject_admission();
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
+            let response =
+                run_restore(&runtime, &mut journal, &request, record, fence, deadline).await?;
+            if request.validate()?.stage == common::snapshot::RestoreStage::Prepare {
+                let record = journal
+                    .get(
+                        request
+                            .options
+                            .get(common::snapshot::OPERATION_ID_OPTION)
+                            .context("missing operation ID")?,
+                    )?
+                    .context("restore record disappeared")?;
+                schedule_restore_expiry(
+                    runtime,
+                    gate,
+                    journal_io,
+                    input_root.to_path_buf(),
+                    record,
+                );
+            }
+            Ok(response)
+        })
+    });
+    tokio::time::timeout_at(deadline, worker)
+        .await
+        .map_err(|_| Error::SandboxOperationDeadline("waiting for restore result".into()))?
+        .context("restore supervisor failed")?
+}
+
+fn schedule_restore_expiry(
+    runtime: CheckpointRestoreRuntime,
+    gate: Arc<OperationGate>,
+    journal_io: Arc<tokio::sync::Semaphore>,
+    input_root: std::path::PathBuf,
+    record: common::snapshot::operation::OperationRecord,
+) {
+    tokio::spawn(async move {
+        let remaining = match unix_ms() {
+            Ok(now) => record.deadline_unix_ms.saturating_sub(now),
+            Err(_) => 0,
+        };
+        tokio::time::sleep_until(Instant::now() + Duration::from_millis(remaining)).await;
+        let deadline = Instant::now() + CLEANUP_BUDGET;
+        let Ok(Ok(permit)) = tokio::time::timeout_at(deadline, journal_io.acquire_owned()).await
+        else {
+            return;
+        };
+        let Ok(fence) = gate.begin(&record.identity.operation_id, deadline).await else {
+            return;
+        };
+        let handle = tokio::runtime::Handle::current();
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            handle.block_on(async move {
+                let mut journal = OperationJournal::open(&input_root, &record.identity.sandbox_id)?;
+                let current = journal
+                    .get(&record.identity.operation_id)?
+                    .context("prepared restore record disappeared")?;
+                if current.phase != Phase::Prepared {
+                    fence.reject_admission();
+                    return Ok::<_, anyhow::Error>(());
+                }
+                let context = CheckpointContext {
+                    operation: current,
+                    deadline,
+                };
+                runtime.sandbox.cleanup_restore_sandbox(&context).await?;
+                journal.advance(
+                    &record.identity.operation_id,
+                    Phase::Completed,
+                    Some(Outcome::FailedReleased),
+                    Some("prepared restore lease expired".into()),
+                )?;
+                fence.finish(Some(Phase::Completed));
+                Ok(())
+            })
+        })
+        .await;
+        if !matches!(result, Ok(Ok(()))) {
+            error!(
+                sl!(),
+                "prepared restore cleanup did not complete: {:?}", result
+            );
+        }
+    });
+}
+
+async fn run_restore(
+    runtime: &CheckpointRestoreRuntime,
+    journal: &mut OperationJournal,
+    request: &common::types::RestoreSandboxRequest,
+    record: common::snapshot::operation::OperationRecord,
+    fence: OperationFence,
+    caller_deadline: Instant,
+) -> Result<SandboxResponse> {
+    use common::snapshot::RestoreStage;
+    let stage = request.validate()?.stage;
+    let id = record.identity.operation_id.clone();
+    let reconcile_prepared = record.phase == Phase::Prepared;
+    let remaining = Duration::from_millis(record.deadline_unix_ms.saturating_sub(unix_ms()?));
+    let mut context = CheckpointContext {
+        operation: record,
+        deadline: caller_deadline.min(Instant::now() + remaining),
+    };
+    fence.set_phase(context.operation.phase);
+    if context.operation.phase == Phase::Completed {
+        if context.operation.outcome == Some(Outcome::Activated) {
+            anyhow::ensure!(stage != RestoreStage::Prepare, "restore already completed");
+            runtime
+                .container_manager
+                .commit_restore_tasks(&context)
+                .await?;
+            fence.finish(None);
+            return Ok(SandboxResponse::RestoreSandbox(
+                context
+                    .operation
+                    .restore_result
+                    .context("missing restore result")?,
+            ));
+        }
+        fence.finish(Some(Phase::Completed));
+        anyhow::bail!("restore operation already failed");
+    }
+    if context.operation.phase == Phase::Admitted {
+        if stage == RestoreStage::Complete {
+            // Complete cannot construct a fresh VM or adopt a new operation.
+            journal.advance(
+                &id,
+                Phase::Completed,
+                Some(Outcome::Rejected),
+                Some("restore must be prepared before complete".into()),
+            )?;
+            fence.reject_admission();
+            anyhow::bail!("restore must be prepared before complete");
+        }
+        if !context.operation.uncertain {
+            let validation = async {
+                require_budget(&context)?;
+                runtime
+                    .sandbox
+                    .validate_restore_sandbox(request, &context)
+                    .await
+            }
+            .await;
+            if let Err(error) = validation {
+                journal.advance(
+                    &id,
+                    Phase::Completed,
+                    Some(Outcome::Rejected),
+                    Some(error_text(&error)),
+                )?;
+                fence.reject_admission();
+                return Err(error);
+            }
+            // Durable before the first host or native side effect.
+            context.operation = journal.advance(&id, Phase::OutcomeUnknown, None, None)?;
+        }
+        let preparation = async {
+            require_budget(&context)?;
+            let info = runtime
+                .sandbox
+                .prepare_restore_sandbox(request, &context)
+                .await?;
+            runtime
+                .container_manager
+                .restore_tasks(&request.tasks, &info.tasks, &context)
+                .await?;
+            Ok::<_, anyhow::Error>(info)
+        }
+        .await;
+        let info = match preparation {
+            Ok(info) => info,
+            Err(error) => return fail_restore(runtime, journal, context, fence, error).await,
+        };
+        context.operation = journal.prepare_restore(&id, info)?;
+        fence.set_phase(Phase::Prepared);
+    }
+    if reconcile_prepared {
+        let reconciled = async {
+            require_budget(&context)?;
+            let info = runtime
+                .sandbox
+                .prepare_restore_sandbox(request, &context)
+                .await?;
+            anyhow::ensure!(
+                Some(&info) == context.operation.restore_result.as_ref(),
+                "prepared restore ownership changed"
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = reconciled {
+            return fail_restore(runtime, journal, context, fence, error).await;
+        }
+    }
+    if stage == RestoreStage::Prepare {
+        anyhow::ensure!(
+            context.operation.phase == Phase::Prepared && !context.operation.uncertain,
+            "restore is not safely prepared"
+        );
+        if Instant::now() >= context.deadline {
+            return fail_restore(
+                runtime,
+                journal,
+                context,
+                fence,
+                anyhow::anyhow!("prepared restore lease expired"),
+            )
+            .await;
+        }
+        let info = context
+            .operation
+            .restore_result
+            .clone()
+            .context("prepared result is missing")?;
+        fence.finish(Some(Phase::Prepared));
+        return Ok(SandboxResponse::RestoreSandbox(info));
+    }
+    if context.operation.phase == Phase::Prepared {
+        context.operation = journal.advance(&id, Phase::Activating, None, None)?;
+        fence.set_phase(Phase::Activating);
+    }
+    anyhow::ensure!(
+        context.operation.phase == Phase::Activating,
+        "restore activation phase is invalid"
+    );
+    let activation = async {
+        require_budget(&context)?;
+        let info = runtime
+            .sandbox
+            .complete_restore_sandbox(request, &context)
+            .await?;
+        let tasks: Vec<_> = request
+            .tasks
+            .iter()
+            .map(|task| common::types::SandboxCheckpointTask {
+                checkpoint_key: task.checkpoint_key.clone(),
+                task_id: task.task_id.clone(),
+                rootfs_device_id: None,
+            })
+            .collect();
+        runtime
+            .container_manager
+            .resume_checkpoint_tasks(&tasks, &context)
+            .await?;
+        Ok::<_, anyhow::Error>(info)
+    }
+    .await;
+    let info = match activation {
+        Ok(info) => info,
+        Err(error) => return fail_restore(runtime, journal, context, fence, error).await,
+    };
+    context.operation = journal.advance(&id, Phase::Completed, Some(Outcome::Activated), None)?;
+    runtime
+        .container_manager
+        .commit_restore_tasks(&context)
+        .await?;
+    fence.finish(None);
+    Ok(SandboxResponse::RestoreSandbox(info))
+}
+
+async fn fail_restore(
+    runtime: &CheckpointRestoreRuntime,
+    journal: &mut OperationJournal,
+    mut context: CheckpointContext,
+    fence: OperationFence,
+    error: anyhow::Error,
+) -> Result<SandboxResponse> {
+    context.deadline = Instant::now() + CLEANUP_BUDGET;
+    let id = &context.operation.identity.operation_id;
+    match runtime.sandbox.cleanup_restore_sandbox(&context).await {
+        Ok(()) => {
+            journal.advance(
+                id,
+                Phase::Completed,
+                Some(Outcome::FailedReleased),
+                Some(error_text(&error)),
+            )?;
+            fence.finish(Some(Phase::Completed));
+            Err(error)
+        }
+        Err(cleanup) => {
+            journal.advance(id, Phase::OutcomeUnknown, None, Some(error_text(&cleanup)))?;
+            Err(error.context(format!("restore cleanup unconfirmed: {cleanup:#}")))
+        }
+    }
+}
+
+fn unix_ms() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .try_into()
+        .context("operation clock overflow")
+}
+
+/// A timed-out caller never drops an in-flight effect or its admission fence.
+/// All journal IO stays on this one blocking job; native implementations must
+/// supervise their own jobs and honor the finite context budget.
+pub(crate) async fn checkpoint(
+    runtime: CheckpointRestoreRuntime,
+    gate: Arc<OperationGate>,
+    journal_io: Arc<tokio::sync::Semaphore>,
+    request: CheckpointSandboxRequest,
+    deadline: Instant,
+) -> Result<SandboxResponse> {
+    let identity = OperationIdentity::checkpoint(&request)?;
+    let plan_path = request
+        .validate()?
+        .storage_plan
+        .context("checkpoint requires storage-plan")?;
+    let journal_permit = tokio::time::timeout_at(deadline, journal_io.acquire_owned())
+        .await
+        .map_err(|_| Error::SandboxOperationDeadline("waiting for checkpoint journal IO".into()))?
+        .context("checkpoint journal IO is closed")?;
+    let fence = gate.begin(&identity.operation_id, deadline).await?;
+    let handle = tokio::runtime::Handle::current();
+    let worker = tokio::task::spawn_blocking(move || {
+        let _journal_permit = journal_permit;
+        handle.block_on(async move {
+            let input_root = Path::new(&plan_path)
+                .parent()
+                .context("storage plan has no parent")?;
+            let mut journal = OperationJournal::open(input_root, &identity.sandbox_id)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let end = unix_ms()?
+                .checked_add(remaining.as_millis().try_into()?)
+                .context("operation deadline overflow")?;
+            let tasks: Vec<_> = request
+                .tasks
+                .iter()
+                .map(|task| task.task_id.clone())
+                .collect();
+            let record = match journal.admit(identity, Path::new(&plan_path), &tasks, end) {
+                Ok(record) => record,
+                Err(error) if error.is::<AdmissionRejected>() => {
+                    fence.reject_admission();
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
+            run_checkpoint(&runtime, &mut journal, request, record, fence, deadline).await
+        })
+    });
+    tokio::time::timeout_at(deadline, worker)
+        .await
+        .map_err(|_| Error::SandboxOperationDeadline("waiting for checkpoint result".into()))?
+        .context("checkpoint supervisor failed")?
+}
+
+async fn run_checkpoint(
+    runtime: &CheckpointRestoreRuntime,
+    journal: &mut OperationJournal,
+    mut request: CheckpointSandboxRequest,
+    record: common::snapshot::operation::OperationRecord,
+    fence: OperationFence,
+    caller_deadline: Instant,
+) -> Result<SandboxResponse> {
+    let operation_id = record.identity.operation_id.clone();
+    let disposition = match record.identity.kind {
+        OperationKind::Checkpoint => SourceDisposition::Resume,
+        OperationKind::Suspend => SourceDisposition::Release,
+        OperationKind::Restore => unreachable!(),
+    };
+    if record.phase == Phase::Completed {
+        if record.outcome == Some(Outcome::Rejected) {
+            fence.reject_admission();
+        } else {
+            let phase = match record.outcome {
+                Some(Outcome::Resumed | Outcome::FailedRunning) => None,
+                _ => Some(Phase::Completed),
+            };
+            fence.finish(phase);
+        }
+        return match record.outcome {
+            Some(Outcome::Resumed | Outcome::Released) => Ok(SandboxResponse::CheckpointSandbox),
+            _ => Err(Error::SandboxOperationPrecondition(
+                record.error.unwrap_or_else(|| "checkpoint failed".into()),
+            )
+            .into()),
+        };
+    }
+    let remaining = Duration::from_millis(record.deadline_unix_ms.saturating_sub(unix_ms()?));
+    let deadline = caller_deadline.min(Instant::now() + remaining);
+    let mut context = CheckpointContext {
+        operation: record,
+        deadline,
+    };
+    fence.set_phase(context.operation.phase);
+
+    if matches!(context.operation.phase, Phase::Admitted | Phase::Capturing) {
+        // Retry budgets permit reconciliation/cleanup; they never authorize a
+        // new capture past the original durable deadline.
+        if context.operation.uncertain || context.operation.phase == Phase::Capturing {
+            context.deadline = caller_deadline.min(Instant::now() + CLEANUP_BUDGET);
+        }
+        if context.operation.phase == Phase::Admitted && context.operation.uncertain {
+            return Err(Error::SandboxOperationPrecondition(
+                "native preflight outcome requires supervised source teardown".into(),
+            )
+            .into());
+        }
+        if context.operation.phase == Phase::Admitted {
+            let preflight: Result<()> = async {
+                require_budget(&context)?;
+                runtime
+                    .sandbox
+                    .validate_checkpoint_sandbox(&request, &context)
+                    .await?;
+                runtime
+                    .container_manager
+                    .prepare_checkpoint_tasks(&mut request.tasks, &context)
+                    .await?;
+                require_budget(&context)?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = preflight {
+                if error.is::<SnapshotOutcomeUnknown>() {
+                    journal.advance(
+                        &operation_id,
+                        Phase::OutcomeUnknown,
+                        None,
+                        Some(error_text(&error)),
+                    )?;
+                    return Err(error);
+                }
+                journal.advance(
+                    &operation_id,
+                    Phase::Completed,
+                    Some(Outcome::Rejected),
+                    Some(error_text(&error)),
+                )?;
+                fence.reject_admission();
+                return Err(error);
+            }
+            context.operation = journal.advance(&operation_id, Phase::Capturing, None, None)?;
+            fence.set_phase(Phase::Capturing);
+        } else {
+            // Recover only local task metadata; no task state may change here.
+            runtime
+                .container_manager
+                .prepare_checkpoint_tasks(&mut request.tasks, &context)
+                .await?;
+        }
+        let capture = async {
+            // Native/task implementations reconcile partial freezes and lost
+            // capture replies using the bound operation, never a new generation.
+            runtime
+                .container_manager
+                .pause_checkpoint_tasks(&request.tasks, &context)
+                .await?;
+            runtime.sandbox.checkpoint_sandbox(&request, &context).await
+        }
+        .await;
+        if let Err(error) = capture {
+            return rollback(runtime, journal, &request, context, fence, error).await;
+        }
+        // If this sync fails, retain the hold and the closed gate. Cleanup
+        // cannot assume that a visible candidate is unsealed.
+        context.operation = journal.advance(&operation_id, Phase::Sealed, None, None)?;
+        fence.set_phase(Phase::Sealed);
+    }
+
+    context.deadline = Instant::now() + CLEANUP_BUDGET;
+    if context.operation.phase == Phase::Sealed {
+        context.operation = journal.advance(&operation_id, Phase::Finishing, None, None)?;
+        fence.set_phase(Phase::Finishing);
+    }
+    anyhow::ensure!(
+        context.operation.phase == Phase::Finishing,
+        "invalid checkpoint recovery phase"
+    );
+    let finish = async {
+        runtime
+            .sandbox
+            .finish_checkpoint_sandbox(&request, &context, disposition)
+            .await?;
+        if disposition == SourceDisposition::Resume {
+            runtime
+                .container_manager
+                .resume_checkpoint_tasks(&request.tasks, &context)
+                .await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = finish {
+        journal.advance(
+            &operation_id,
+            Phase::OutcomeUnknown,
+            None,
+            Some(error_text(&error)),
+        )?;
+        return Err(error);
+    }
+    let outcome = match disposition {
+        SourceDisposition::Resume => Outcome::Resumed,
+        SourceDisposition::Release => Outcome::Released,
+    };
+    journal.advance(&operation_id, Phase::Completed, Some(outcome), None)?;
+    fence.finish(if disposition == SourceDisposition::Resume {
+        None
+    } else {
+        Some(Phase::Completed)
+    });
+    Ok(SandboxResponse::CheckpointSandbox)
+}
+
+fn require_budget(context: &CheckpointContext) -> Result<()> {
+    if Instant::now() >= context.deadline || unix_ms()? >= context.operation.deadline_unix_ms {
+        return Err(Error::SandboxOperationDeadline("before native capture".into()).into());
+    }
+    Ok(())
+}
+
+async fn rollback(
+    runtime: &CheckpointRestoreRuntime,
+    journal: &mut OperationJournal,
+    request: &CheckpointSandboxRequest,
+    mut context: CheckpointContext,
+    fence: OperationFence,
+    error: anyhow::Error,
+) -> Result<SandboxResponse> {
+    context.deadline = Instant::now() + CLEANUP_BUDGET;
+    let cleanup = async {
+        // This must reject a sealed payload, including a lost capture reply.
+        runtime
+            .sandbox
+            .cleanup_sandbox_checkpoint(request, &context)
+            .await?;
+        runtime
+            .container_manager
+            .resume_checkpoint_tasks(&request.tasks, &context)
+            .await
+    }
+    .await;
+    let id = &context.operation.identity.operation_id;
+    match cleanup {
+        Ok(()) => {
+            journal.advance(
+                id,
+                Phase::Completed,
+                Some(Outcome::FailedRunning),
+                Some(error_text(&error)),
+            )?;
+            fence.finish(None);
+            Err(error)
+        }
+        Err(cleanup_error) => {
+            journal.advance(
+                id,
+                Phase::OutcomeUnknown,
+                None,
+                Some(error_text(&cleanup_error)),
+            )?;
+            Err(error.context(format!("source reconciliation failed: {cleanup_error:#}")))
+        }
+    }
+}
+
+fn error_text(error: &anyhow::Error) -> String {
+    let mut text = format!("{error:#}");
+    if text.len() > 4096 {
+        let mut boundary = 4096;
+        while !text.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        text.truncate(boundary);
+    }
+    text
+}

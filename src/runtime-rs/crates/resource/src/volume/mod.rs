@@ -44,6 +44,11 @@ pub struct VolumeContext<'a> {
 
 #[async_trait]
 pub trait Volume: Send + Sync {
+    fn snapshot_mount(&self) -> Result<Option<crate::snapshot::SnapshotMount>> {
+        Err(anyhow!(
+            "volume type does not support snapshot resource binding"
+        ))
+    }
     fn get_volume_mount(&self) -> Result<Vec<oci::Mount>>;
     fn get_storage(&self) -> Result<Vec<agent::Storage>>;
     fn get_device_id(&self) -> Result<Option<String>>;
@@ -106,6 +111,8 @@ impl VolumeResource {
         let emptydir_mode = ctx.emptydir_mode;
         let fs_sharing_supported = ctx.fs_sharing_supported;
         let oci_mounts = &spec.mounts().clone().unwrap_or_default();
+        let snapshot =
+            crate::snapshot::TaskResourceDeclarations::parse(spec.annotations().as_ref())?;
         info!(sl!(), " oci mount is : {:?}", oci_mounts.clone());
         // handle mounts
         for m in oci_mounts {
@@ -176,13 +183,17 @@ impl VolumeResource {
                 )
             } else if share_fs_volume::is_share_fs_volume(m) {
                 Arc::new(
-                    share_fs_volume::ShareFsVolume::new(
+                    share_fs_volume::ShareFsVolume::new_named(
                         share_fs,
                         m,
                         cid,
                         read_only,
                         ctx.agent.clone(),
                         self.volume_manager.clone(),
+                        snapshot
+                            .as_ref()
+                            .map(|declarations| declarations.volume_target(m.destination()))
+                            .transpose()?,
                     )
                     .await
                     .with_context(|| format!("new share fs volume {m:?}"))?,

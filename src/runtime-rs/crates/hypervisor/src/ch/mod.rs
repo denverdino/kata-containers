@@ -26,6 +26,7 @@ macro_rules! sl {
 mod inner;
 mod inner_device;
 mod inner_hypervisor;
+mod snapshot;
 mod utils;
 
 use inner::CloudHypervisorInner;
@@ -33,7 +34,7 @@ use inner::CloudHypervisorInner;
 #[derive(Debug)]
 pub struct CloudHypervisor {
     inner: Arc<RwLock<CloudHypervisorInner>>,
-    exit_waiter: Mutex<(mpsc::Receiver<i32>, i32)>,
+    exit_waiter: Mutex<(mpsc::Receiver<i32>, Option<i32>)>,
 }
 
 impl CloudHypervisor {
@@ -42,7 +43,7 @@ impl CloudHypervisor {
 
         Self {
             inner: Arc::new(RwLock::new(CloudHypervisorInner::new(Some(exit_notify)))),
-            exit_waiter: Mutex::new((exit_waiter, 0)),
+            exit_waiter: Mutex::new((exit_waiter, None)),
         }
     }
 
@@ -60,6 +61,10 @@ impl Default for CloudHypervisor {
 
 #[async_trait]
 impl Hypervisor for CloudHypervisor {
+    fn snapshot_control(&self) -> Option<&dyn crate::snapshot::SnapshotHypervisor> {
+        Some(self)
+    }
+
     async fn prepare_vm(
         &self,
         id: &str,
@@ -77,18 +82,26 @@ impl Hypervisor for CloudHypervisor {
     }
 
     async fn stop_vm(&self) -> Result<()> {
-        let mut inner = self.inner.write().await;
-        inner.stop_vm().await
+        crate::snapshot::SnapshotHypervisor::release_snapshot(
+            self,
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .await
     }
 
     async fn wait_vm(&self) -> Result<i32> {
         debug!(sl!(), "Waiting CH vmm");
         let mut waiter = self.exit_waiter.lock().await;
-        if let Some(exitcode) = waiter.0.recv().await {
-            waiter.1 = exitcode;
+        if let Some(code) = waiter.1 {
+            return Ok(code);
         }
-
-        Ok(waiter.1)
+        let code = waiter
+            .0
+            .recv()
+            .await
+            .context("CH exit monitor closed without confirming process exit")?;
+        waiter.1 = Some(code);
+        Ok(code)
     }
 
     async fn pause_vm(&self) -> Result<()> {
@@ -246,7 +259,41 @@ impl Persist for CloudHypervisor {
         let inner = CloudHypervisorInner::restore(exit_notify, hypervisor_state).await?;
         Ok(Self {
             inner: Arc::new(RwLock::new(inner)),
-            exit_waiter: Mutex::new((exit_waiter, 0)),
+            exit_waiter: Mutex::new((exit_waiter, None)),
         })
+    }
+}
+
+#[cfg(test)]
+mod snapshot_exit_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn snapshot_ch_exit_requires_a_confirmed_status() {
+        let (sender, receiver) = mpsc::channel(1);
+        let ch = CloudHypervisor {
+            inner: Arc::new(RwLock::new(CloudHypervisorInner::new(None))),
+            exit_waiter: Mutex::new((receiver, None)),
+        };
+        drop(sender);
+        for _ in 0..2 {
+            assert!(ch
+                .wait_vm()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("without confirming"));
+        }
+
+        let (sender, receiver) = mpsc::channel(1);
+        let ch = CloudHypervisor {
+            inner: Arc::new(RwLock::new(CloudHypervisorInner::new(None))),
+            exit_waiter: Mutex::new((receiver, None)),
+        };
+        sender.send(7).await.unwrap();
+        drop(sender);
+        for _ in 0..2 {
+            assert_eq!(ch.wait_vm().await.unwrap(), 7);
+        }
     }
 }

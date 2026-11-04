@@ -4,40 +4,19 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use std::{
-    io,
-    os::unix::{
-        fs::{FileTypeExt, OpenOptionsExt},
-        io::RawFd,
-        prelude::AsRawFd,
-    },
-    pin::Pin,
-    task::{Context as TaskContext, Poll},
-};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 
 use anyhow::{Context, Result};
 use tokio::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{AsyncRead, AsyncWrite},
+    net::unix::pipe,
 };
 use url::Url;
 
 use super::binary_io::{self, BinaryLogger};
 
-/// Clear O_NONBLOCK for an fd (turn it into blocking mode).
-fn set_flag_with_blocking(fd: RawFd) {
-    let flag = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flag < 0 {
-        error!(sl!(), "failed to fcntl(F_GETFL) fd {} ret {}", fd, flag);
-        return;
-    }
-    let ret = unsafe { libc::fcntl(fd, libc::F_SETFL, flag & !libc::O_NONBLOCK) };
-    if ret < 0 {
-        error!(sl!(), "failed to fcntl(F_SETFL) fd {} ret {}", fd, ret);
-    }
-}
-
-fn open_fifo_write(path: &str) -> Result<File> {
+fn open_fifo_write(path: &str) -> Result<Box<dyn AsyncWrite + Send + Unpin>> {
     let std_file = std::fs::OpenOptions::new()
         .write(true)
         // It's not for non-block openning FIFO but for non-block stream which
@@ -46,15 +25,14 @@ fn open_fifo_write(path: &str) -> Result<File> {
         .open(path)
         .with_context(|| format!("open fifo for write: {path}"))?;
 
-    // Debug
     let meta = std_file.metadata()?;
-    if !meta.file_type().is_fifo() {
-        debug!(sl!(), "[DEBUG]{} is not a fifo (type mismatch)", path);
+    if meta.file_type().is_fifo() {
+        // Reactor-backed FIFO IO closes synchronously on cancellation. A
+        // blocking tokio::fs job can otherwise keep the retiring shim alive.
+        Ok(Box::new(pipe::Sender::from_file(std_file)?))
+    } else {
+        Ok(Box::new(File::from_std(std_file)))
     }
-
-    set_flag_with_blocking(std_file.as_raw_fd());
-
-    Ok(File::from_std(std_file))
 }
 
 pub struct ShimIo {
@@ -82,17 +60,12 @@ impl ShimIo {
 
             // Since we had opened the stdin as write mode in the Process::new function,
             // thus it wouldn't be blocked to open it as read mode.
-            match OpenOptions::new()
+            match std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NONBLOCK)
                 .open(&stdin)
-                .await
             {
-                Ok(file) => {
-                    // Set it to blocking to avoid infinitely handling EAGAIN when the reader is empty
-                    set_flag_with_blocking(file.as_raw_fd());
-                    Some(Box::new(file))
-                }
+                Ok(file) => Some(Box::new(pipe::Receiver::from_file(file)?)),
                 Err(err) => {
                     error!(sl!(), "failed to open {} error {:?}", &stdin, err);
                     None
@@ -138,7 +111,7 @@ impl ShimIo {
                 if url.scheme() == "fifo" {
                     let path = url.path();
                     match open_fifo_write(path) {
-                        Ok(f) => return Some(Box::new(ShimIoWrite::File(f))),
+                        Ok(f) => return Some(f),
                         Err(err) => error!(sl!(), "failed to open fifo {} error {:?}", path, err),
                     }
                 } else {
@@ -160,32 +133,86 @@ impl ShimIo {
     }
 }
 
-#[derive(Debug)]
-enum ShimIoWrite {
-    File(File),
-    // TODO: support other type
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-impl AsyncWrite for ShimIoWrite {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        match &mut *self {
-            ShimIoWrite::File(f) => Pin::new(f).poll_write(cx, buf),
-        }
+    fn references(metadata: &std::fs::Metadata) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| std::fs::metadata(entry.ok()?.path()).ok())
+            .filter(|other| metadata.dev() == other.dev() && metadata.ino() == other.ino())
+            .count()
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        match &mut *self {
-            ShimIoWrite::File(f) => Pin::new(f).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        match &mut *self {
-            ShimIoWrite::File(f) => Pin::new(f).poll_shutdown(cx),
+    #[tokio::test]
+    async fn checkpoint_fifo_cancellation_closes_pending_descriptors() {
+        for output in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("io");
+            nix::unistd::mkfifo(
+                &path,
+                nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+            )
+            .unwrap();
+            let keeper = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+                .unwrap();
+            let metadata = keeper.metadata().unwrap();
+            let baseline = references(&metadata);
+            if output {
+                let buffer = [1u8; 4096];
+                loop {
+                    let n = unsafe {
+                        libc::write(keeper.as_raw_fd(), buffer.as_ptr().cast(), buffer.len())
+                    };
+                    if n < 0 {
+                        assert_eq!(
+                            std::io::Error::last_os_error().kind(),
+                            std::io::ErrorKind::WouldBlock
+                        );
+                        break;
+                    }
+                }
+                let mut writer = open_fifo_write(path.to_str().unwrap()).unwrap();
+                {
+                    let pending = writer.write_all(b"blocked");
+                    tokio::pin!(pending);
+                    std::future::poll_fn(|cx| {
+                        assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
+                        std::task::Poll::Ready(())
+                    })
+                    .await;
+                }
+                drop(writer);
+            } else {
+                let path = Some(path.display().to_string());
+                let mut io = ShimIo::new(&path, &None, &None, "task", "namespace")
+                    .await
+                    .unwrap();
+                let mut buffer = [0u8; 1];
+                {
+                    let pending = io.stdin.as_mut().unwrap().read(&mut buffer);
+                    tokio::pin!(pending);
+                    std::future::poll_fn(|cx| {
+                        assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
+                        std::task::Poll::Ready(())
+                    })
+                    .await;
+                }
+                drop(io);
+            }
+            assert_eq!(
+                references(&metadata),
+                baseline,
+                "retired FIFO retained a descriptor"
+            );
         }
     }
 }

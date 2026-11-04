@@ -113,7 +113,9 @@ pub fn reflink_copy<S: AsRef<Path>, D: AsRef<Path>>(src: S, dst: D) -> Result<()
     // Reflink copy, and fallback to regular copy if reflink fails.
     let src_file = fs::File::open(src_path)?;
     let dst_file = fs::File::create(dst_path)?;
-    if let Err(e) = do_reflink_copy(src_file, dst_file) {
+    let cloned = reflink_clone(&src_file, &dst_file);
+    drop((src_file, dst_file));
+    if let Err(e) = cloned {
         match e.raw_os_error() {
             // Cross dev copy or filesystem doesn't support reflink, do regular copy
             Some(os_err)
@@ -158,8 +160,9 @@ fn do_regular_copy(src: &str, dst: &str) -> Result<()> {
     }
 }
 
-/// Copy file by reflink
-fn do_reflink_copy(src: File, dst: File) -> Result<()> {
+/// Attempt a copy-on-write clone using already-open file descriptors.
+/// Errors are returned without a pathname-based copy fallback.
+pub fn reflink_clone(src: &File, dst: &File) -> Result<()> {
     use nix::ioctl_write_int;
     // FICLONE ioctl number definition, from include/linux/fs.h
     const FS_IOC_MAGIC: u8 = 0x94;

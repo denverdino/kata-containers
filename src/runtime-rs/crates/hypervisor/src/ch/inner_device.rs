@@ -46,6 +46,23 @@ use virtio_bindings::bindings::virtio_blk::VIRTIO_BLK_ID_BYTES;
 
 const VIRTIO_FS: &str = "virtio-fs";
 
+// Cloud Hypervisor v54 API defaults; zero in Kata's config means unset.
+const DEFAULT_CH_FS_QUEUE_SIZE: u16 = 1024;
+const DEFAULT_CH_NET_QUEUE_SIZE: u16 = 256;
+
+fn resolve_queue_size(requested: u64, default: u16) -> Result<u16> {
+    let size = if requested == 0 {
+        default
+    } else {
+        u16::try_from(requested)?
+    };
+    ensure!(
+        size.is_power_of_two(),
+        "virtio queue size must be a power of two"
+    );
+    Ok(size)
+}
+
 impl CloudHypervisorInner {
     pub(crate) async fn add_device(&mut self, device: DeviceType) -> Result<DeviceType> {
         if let DeviceType::Network(net) = &device {
@@ -151,8 +168,8 @@ impl CloudHypervisorInner {
             ));
         }
 
-        let num_queues = device.config.queue_num as usize;
-        let queue_size = u16::try_from(device.config.queue_size)?;
+        let num_queues = usize::try_from(device.config.queue_num.max(1))?;
+        let queue_size = resolve_queue_size(device.config.queue_size, DEFAULT_CH_FS_QUEUE_SIZE)?;
 
         let socket_path = if device.config.sock_path.starts_with('/') {
             PathBuf::from(device.config.sock_path)
@@ -348,9 +365,8 @@ impl CloudHypervisorInner {
         let netdev = device.clone();
 
         let mut clh_net_config = NetConfig::try_from(device.config)?;
-        // When using fds to pass the tap device to cloud-hypervisor, tap and id fields should be None
+        // TAP descriptors replace the host path; the stable ID is also used on restore.
         clh_net_config.tap = None;
-        clh_net_config.id = None;
         let files = open_named_tuntap(&netdev.config.host_dev_name, netdev.config.queue_num as u32)
             .context("open named tuntap")?;
 
@@ -399,9 +415,8 @@ impl CloudHypervisorInner {
                     let network_queues_pairs = net_device.config.queue_num;
 
                     let mut net_config = NetConfig::try_from(net_device.config.clone())?;
-                    // When using fds to pass the tap device to cloud-hypervisor, tap and id fields should be None
+                    // Keep the stable device ID when passing TAP descriptors.
                     net_config.tap = None;
-                    net_config.id = None;
 
                     info!(
                         sl!(),
@@ -492,7 +507,7 @@ impl TryFrom<NetworkConfig> for NetConfig {
                 id: Some(cfg.virt_iface_name.clone()),
                 // Kata counts RX/TX pairs; CLH counts individual virtqueues.
                 num_queues: cfg.queue_num * 2,
-                queue_size: cfg.queue_size as u16,
+                queue_size: resolve_queue_size(cfg.queue_size as u64, DEFAULT_CH_NET_QUEUE_SIZE)?,
                 mac: MacAddr { bytes: mac.0 },
                 ..Default::default()
             };
@@ -562,8 +577,8 @@ impl TryFrom<ShareFsSettings> for FsConfig {
         let cfg = settings.cfg;
         let vm_path = settings.vm_path;
 
-        let num_queues = cfg.queue_num as usize;
-        let queue_size = u16::try_from(cfg.queue_size)?;
+        let num_queues = usize::try_from(cfg.queue_num.max(1))?;
+        let queue_size = resolve_queue_size(cfg.queue_size, DEFAULT_CH_FS_QUEUE_SIZE)?;
 
         let socket_path = if cfg.sock_path.starts_with('/') {
             PathBuf::from(cfg.sock_path)
@@ -726,6 +741,79 @@ mod tests {
         let net = NetConfig::try_from(cfg);
         assert!(net.is_ok());
         assert_eq!(net.unwrap(), expected);
+    }
+
+    #[test]
+    fn snapshot_ch_create_and_add_net_json_queue_defaults() {
+        let fs = FsConfig::try_from(ShareFsSettings::new(
+            ShareFsConfig {
+                mount_tag: "kataShared".into(),
+                sock_path: "virtiofsd.sock".into(),
+                queue_num: 1,
+                queue_size: 0,
+                ..Default::default()
+            },
+            "/run/kata/test".into(),
+        ))
+        .unwrap();
+        let vm = ch_config::VmConfig {
+            fs: Some(vec![fs]),
+            ..Default::default()
+        };
+        let create = serde_json::to_value(vm).unwrap();
+        assert_eq!(create["fs"][0]["num_queues"], 1);
+        assert_eq!(create["fs"][0]["queue_size"], 1024);
+        let net = NetConfig::try_from(NetworkConfig {
+            host_dev_name: "tap0".into(),
+            virt_iface_name: "eth0".into(),
+            guest_mac: Some(Address([2, 0, 0, 0, 0, 1])),
+            queue_num: 1,
+            queue_size: 256,
+            ..Default::default()
+        })
+        .unwrap();
+        let add_net = serde_json::to_value(net).unwrap();
+        assert_eq!(add_net["num_queues"], 2);
+        assert_eq!(add_net["queue_size"], 256);
+        assert_eq!(add_net["id"], "eth0");
+    }
+
+    #[rstest]
+    #[case(0, 1024)]
+    #[case(256, 256)]
+    #[case(512, 512)]
+    fn snapshot_ch_fs_queue_size(#[case] requested: u64, #[case] expected: u16) {
+        let fs = FsConfig::try_from(ShareFsSettings::new(
+            ShareFsConfig {
+                queue_size: requested,
+                ..Default::default()
+            },
+            "/run/kata/test".into(),
+        ))
+        .unwrap();
+        assert_eq!(fs.queue_size, expected);
+        assert_eq!(fs.num_queues, 1);
+    }
+
+    #[test]
+    fn snapshot_ch_queue_sizes_reject_invalid_values() {
+        for size in [3, 65536] {
+            assert!(FsConfig::try_from(ShareFsSettings::new(
+                ShareFsConfig {
+                    queue_size: size,
+                    ..Default::default()
+                },
+                "/run/kata/test".into()
+            ))
+            .is_err());
+            assert!(NetConfig::try_from(NetworkConfig {
+                guest_mac: Some(Address([2, 0, 0, 0, 0, 1])),
+                queue_num: 1,
+                queue_size: size as usize,
+                ..Default::default()
+            })
+            .is_err());
+        }
     }
 
     #[tokio::test]

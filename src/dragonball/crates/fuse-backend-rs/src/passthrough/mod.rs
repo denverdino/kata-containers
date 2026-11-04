@@ -357,6 +357,14 @@ impl HandleMap {
     }
 }
 
+#[derive(Clone)]
+enum SyncfsFile {
+    Ready(Arc<File>),
+    // A lookup need not have read permission. Keep the exact object pinned;
+    // Syncfs must reopen it successfully before reporting synchronization.
+    Path(Arc<File>),
+}
+
 /// A file system that simply "passes through" all requests it receives to the underlying file
 /// system.
 ///
@@ -381,6 +389,9 @@ pub struct PassthroughFs<S: BitmapSlice + Send + Sync = ()> {
     ino_allocator: UniqueInodeGenerator,
     // Maps mount IDs to an open FD on the respective ID for the purpose of open_by_handle_at().
     mount_fds: MountFds,
+    // Keep one syncable mount descriptor per encountered filesystem, even
+    // after the guest forgets all of its cached inodes.
+    syncfs_filesystems: RwLock<BTreeMap<u64, SyncfsFile>>,
 
     // File descriptor pointing to the `/proc/self/fd` directory. This is used to convert an fd from
     // `inodes` into one that can go into `handles`. This is accomplished by reading the
@@ -461,6 +472,7 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
             next_handle: AtomicU64::new(1),
 
             mount_fds,
+            syncfs_filesystems: Default::default(),
             proc_self_fd,
 
             writeback: AtomicBool::new(false),
@@ -620,6 +632,7 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
     ) -> io::Result<(File, Option<FileHandle>, StatExt)> {
         let path_file = self.open_file_restricted(dir, name, libc::O_PATH, 0)?;
         let st = statx(&path_file, None)?;
+        self.remember_syncfs_mount(&path_file, &st)?;
         let handle = if self.cfg.inode_file_handles {
             FileHandle::from_fd(&path_file)?
         } else {
@@ -627,6 +640,35 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
         };
 
         Ok((path_file, handle, st))
+    }
+
+    fn remember_syncfs_mount(&self, path_file: &File, st: &StatExt) -> io::Result<()> {
+        if !is_safe_inode(st.st.st_mode)
+            || self
+                .syncfs_filesystems
+                .read()
+                .unwrap()
+                .contains_key(&st.st.st_dev)
+        {
+            return Ok(());
+        }
+        let file = match reopen_fd_through_proc(
+            path_file,
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            &self.proc_self_fd,
+        ) {
+            Ok(file) => SyncfsFile::Ready(Arc::new(file)),
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
+                SyncfsFile::Path(Arc::new(path_file.try_clone()?))
+            }
+            Err(error) => return Err(error),
+        };
+        self.syncfs_filesystems
+            .write()
+            .unwrap()
+            .entry(st.st.st_dev)
+            .or_insert(file);
+        Ok(())
     }
 
     fn to_openable_handle(&self, fh: FileHandle) -> io::Result<Arc<OpenableFileHandle>> {
@@ -1019,7 +1061,7 @@ mod tests {
     use log;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::ops::Deref;
-    use std::os::unix::prelude::MetadataExt;
+    use std::os::unix::prelude::{MetadataExt, OsStrExt};
     use vmm_sys_util::{tempdir::TempDir, tempfile::TempFile};
 
     fn prepare_passthroughfs() -> PassthroughFs {
@@ -1074,6 +1116,102 @@ mod tests {
                 assert_eq!(fs.no_open.load(Ordering::Relaxed), cfg);
             })
             .unwrap();
+    }
+
+    #[test]
+    fn checkpoint_syncfs_reaches_mounted_passthrough_backend() {
+        let source = TempDir::new().unwrap();
+        std::fs::write(source.as_path().join("dirty"), b"guest bytes").unwrap();
+        let fs = PassthroughFs::<()>::new(Config {
+            root_dir: source.as_path().to_str().unwrap().to_owned(),
+            do_import: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(fs.syncfs(&Context::default()).is_err());
+        // A missing mount ID must not affect normal access or writeback.
+        let pinned = File::open(source.as_path()).unwrap();
+        let mut stat = statx(&pinned, None).unwrap();
+        stat.mnt_id = 0;
+        fs.remember_syncfs_mount(&pinned, &stat).unwrap();
+        fs.import().unwrap();
+        let vfs = Vfs::new(VfsOptions::default());
+        vfs.mount(Box::new(fs), "/guest").unwrap();
+        vfs.syncfs(&Context::default()).unwrap();
+        assert_eq!(
+            std::fs::read(source.as_path().join("dirty")).unwrap(),
+            b"guest bytes"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an isolated mount namespace and CAP_SYS_ADMIN"]
+    fn checkpoint_syncfs_retains_forgotten_submount() {
+        let source = TempDir::new().unwrap();
+        let submount = source.as_path().join("sub mount");
+        std::fs::create_dir(&submount).unwrap();
+        let target = CString::new(submount.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe {
+                libc::mount(
+                    CStr::from_bytes_with_nul(b"tmpfs\0").unwrap().as_ptr(),
+                    target.as_ptr(),
+                    CStr::from_bytes_with_nul(b"tmpfs\0").unwrap().as_ptr(),
+                    libc::MS_NODEV | libc::MS_NOSUID,
+                    std::ptr::null(),
+                )
+            },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        struct Mounted(CString);
+        impl Drop for Mounted {
+            fn drop(&mut self) {
+                assert_eq!(unsafe { libc::umount2(self.0.as_ptr(), 0) }, 0);
+            }
+        }
+        let _mount = Mounted(target);
+        let fs = PassthroughFs::<()>::new(Config {
+            root_dir: source.as_path().to_str().unwrap().to_owned(),
+            do_import: false,
+            ..Default::default()
+        })
+        .unwrap();
+        fs.import().unwrap();
+        let directory = fs
+            .do_lookup(
+                fuse::ROOT_ID,
+                CStr::from_bytes_with_nul(b"sub mount\0").unwrap(),
+            )
+            .unwrap();
+        std::fs::write(submount.join("dirty"), b"write before FORGET").unwrap();
+        let file = fs
+            .do_lookup(
+                directory.inode,
+                CStr::from_bytes_with_nul(b"dirty\0").unwrap(),
+            )
+            .unwrap();
+        fs.forget(&Context::default(), file.inode, 1);
+        fs.forget(&Context::default(), directory.inode, 1);
+        assert!(fs.inode_map.get(file.inode).is_err());
+        assert!(fs.inode_map.get(directory.inode).is_err());
+        assert_eq!(fs.syncfs_filesystems.read().unwrap().len(), 2);
+        for mount in fs.syncfs_filesystems.read().unwrap().values() {
+            let SyncfsFile::Ready(file) = mount else {
+                panic!("fixture mount was not readable")
+            };
+            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
+            assert_eq!(flags & libc::O_PATH, 0);
+        }
+        fs.syncfs(&Context::default()).unwrap();
+        assert_eq!(
+            std::fs::read(submount.join("dirty")).unwrap(),
+            b"write before FORGET"
+        );
+        // Close all backend mount references before unmounting the fixture.
+        drop(fs);
     }
 
     #[test]

@@ -275,4 +275,5 @@ codegen-units = 1
 opt-level = "z"
 
 [patch.crates-io]
+containerd-shim-protos = { git = "https://github.com/Apokleos/rust-extensions", rev = "8515b391aeac177288d1c9f7940b671e401a27d2" }
 fuse-backend-rs = { path = "src/dragonball/crates/fuse-backend-rs" }

@@ -84,6 +84,10 @@ impl CgroupManager for Manager {
         }
     }
 
+    fn freezer_state(&self) -> Result<FreezerState> {
+        self.fs_manager.freezer_state()
+    }
+
     fn destroy(&self) -> Result<()> {
         self.dbus_client.kill_unit()?;
         self.fs_manager.destroy()

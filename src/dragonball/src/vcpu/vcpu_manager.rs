@@ -122,6 +122,10 @@ pub enum VcpuManagerError {
     #[error("failure while sending message to vCPU thread: {0}")]
     VcpuEvent(#[source] VcpuError),
 
+    /// A vCPU thread terminated without completing its exit path.
+    #[error("vcpu thread {0} panicked while joining")]
+    VcpuJoin(u8),
+
     /// vCPU Error
     #[error("vcpu internal error: {0}")]
     Vcpu(#[source] VcpuError),
@@ -904,25 +908,33 @@ impl VcpuManager {
     // exit vcpus and notify the vmm exit event
     fn exit_vcpus(&mut self, cpu_indexes: &[u8]) -> Result<()> {
         info!("exiting vcpus {cpu_indexes:?}");
+        let mut signal_error = None;
         for cpu_id in cpu_indexes {
             if self.vcpu_infos.get(*cpu_id as usize).is_none() {
                 return Err(VcpuManagerError::VcpuNotFound(*cpu_id));
             }
             if let Some(handle) = &self.vcpu_infos[*cpu_id as usize].handle {
-                handle
-                    .send_event(VcpuEvent::Exit)
-                    .map_err(VcpuManagerError::VcpuEvent)?;
+                if !handle.is_finished() {
+                    if let Err(error) = handle.send_event(VcpuEvent::Exit) {
+                        if !handle.is_finished() {
+                            signal_error.get_or_insert(VcpuManagerError::VcpuEvent(error));
+                        }
+                    }
+                }
             } else {
                 return Err(VcpuManagerError::VcpuNotFound(*cpu_id));
             }
+        }
+
+        if let Some(error) = signal_error {
+            return Err(error);
         }
 
         for cpu_id in cpu_indexes {
             let handle = self.vcpu_infos[*cpu_id as usize].handle.take().unwrap();
             handle
                 .join_vcpu_thread()
-                .map_err(|e| error!("vcpu exit error! {e:?}"))
-                .ok();
+                .map_err(|_| VcpuManagerError::VcpuJoin(*cpu_id))?;
         }
 
         let tids: &mut Vec<(u8, u32)> = &mut self

@@ -10,8 +10,14 @@ mod inner_hypervisor;
 use super::HypervisorState;
 use inner::DragonballInner;
 use persist::sandbox_persist::Persist;
+#[cfg(target_arch = "x86_64")]
+mod memory;
 mod seccomp;
+#[cfg(target_arch = "x86_64")]
+mod snapshot;
 pub mod vmm_instance;
+#[cfg(target_arch = "x86_64")]
+pub use dragonball::snapshot::capture::{CaptureReport, SnapshotFiles};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -70,6 +76,10 @@ impl Dragonball {
 
 #[async_trait]
 impl Hypervisor for Dragonball {
+    #[cfg(target_arch = "x86_64")]
+    fn snapshot_control(&self) -> Option<&dyn crate::snapshot::SnapshotHypervisor> {
+        Some(self)
+    }
     #[instrument]
     async fn prepare_vm(
         &self,
@@ -85,26 +95,23 @@ impl Hypervisor for Dragonball {
     #[instrument]
     async fn start_vm(&self, timeout: i32) -> Result<()> {
         let mut inner = self.inner.write().await;
-        let ret = inner.start_vm(timeout).await;
-
-        if ret.is_ok() && inner.config.device_info.reclaim_guest_freed_memory {
-            // The virtio-balloon device must be inserted into dragonball and
-            // recognized by the guest kernel only after the dragonball upcall is ready.
-            // The dragonball upcall is not ready immediately after the VM starts,
-            // so here we create an asynchronous task that waits for 5 seconds before
-            // inserting the virtio-balloon device.
-            let inner_clone = self.inner.clone();
+        let result = inner.start_vm(timeout).await;
+        // Legacy template restore cannot restore a balloon. Preserve its
+        // post-boot insertion until templates use the held restore path.
+        if result.is_ok()
+            && inner.config.device_info.reclaim_guest_freed_memory
+            && (inner.config.vm_template.boot_from_template
+                || inner.config.vm_template.boot_to_be_template)
+        {
+            let inner = self.inner.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-                inner_clone
-                    .write()
-                    .await
-                    .try_insert_balloon_f_reporting()
-                    .await;
+                if let Err(error) = inner.write().await.insert_balloon_f_reporting() {
+                    error!(sl!(), "failed to insert reporting balloon: {error:#}");
+                }
             });
         }
-
-        ret
+        result
     }
 
     async fn stop_vm(&self) -> Result<()> {

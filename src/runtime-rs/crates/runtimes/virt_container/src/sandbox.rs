@@ -152,6 +152,14 @@ impl SandboxInner {
             vmm_exit_watched: false,
         }
     }
+
+    fn require_memory_restore_target(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.state == SandboxState::Init && !self.vmm_start_attempted,
+            "MEMORY restore requires a fresh sandbox"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -183,6 +191,8 @@ pub struct VirtSandbox {
     // Resource cleanup waits for this confirmation after VM startup.
     vmm_exit_confirmed: CancellationToken,
     vmm_process: Arc<RwLock<Option<VmmProcessIdentity>>>,
+    snapshot_released: CancellationToken,
+    restore_pending: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -338,6 +348,306 @@ impl std::fmt::Debug for VirtSandbox {
 }
 
 impl VirtSandbox {
+    pub(crate) fn snapshot_hypervisor(
+        &self,
+    ) -> Result<&dyn hypervisor::snapshot::SnapshotHypervisor> {
+        self.hypervisor
+            .snapshot_control()
+            .context("native MEMORY snapshot backend is unavailable")
+    }
+
+    pub(crate) async fn snapshot_backend(&self) -> String {
+        self.resource_manager
+            .config()
+            .await
+            .runtime
+            .hypervisor_name
+            .clone()
+    }
+
+    pub(crate) async fn snapshot_config(&self) -> HypervisorConfig {
+        self.hypervisor.hypervisor_config().await
+    }
+
+    pub(crate) async fn validate_snapshot_resource_policies(
+        &self,
+        plan: &common::snapshot::operation::StoragePlan,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        use common::snapshot::operation::{Fidelity, StoragePolicy};
+        if plan.fidelity == Fidelity::Memory
+            && plan.resources.iter().any(|resource| {
+                matches!(
+                    resource.policy,
+                    StoragePolicy::ExternalLive | StoragePolicy::Regenerated
+                )
+            })
+        {
+            let config = self.resource_manager.config().await;
+            let inline = config.runtime.hypervisor_name == hypervisor::HYPERVISOR_DRAGONBALL
+                && self
+                    .hypervisor
+                    .hypervisor_config()
+                    .await
+                    .shared_fs
+                    .shared_fs
+                    .as_deref()
+                    == Some("inline-virtio-fs");
+            let scoped = config.runtime.hypervisor_name == hypervisor::HYPERVISOR_NAME_CH
+                && self
+                    .resource_manager
+                    .preflight_scoped_snapshot(deadline)
+                    .await?;
+            anyhow::ensure!(
+                inline || scoped,
+                "MEMORY live resources require scoped retained-file identity"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn publish_filesystem_policy(
+        &self,
+        policy: &resource::share_fs::snapshot_policy::SnapshotFsPolicy,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        if self.snapshot_backend().await != hypervisor::HYPERVISOR_NAME_CH {
+            return Ok(());
+        }
+        if !self
+            .resource_manager
+            .preflight_scoped_snapshot(deadline)
+            .await?
+        {
+            anyhow::ensure!(
+                policy.resources.is_empty(),
+                "virtiofsd has no scoped retained-file identity"
+            );
+            return Ok(());
+        }
+        self.resource_manager
+            .publish_snapshot_policy(policy, deadline.into_std())
+            .await
+    }
+
+    pub(crate) async fn snapshot_device_ids(&self) -> Result<Vec<String>> {
+        self.resource_manager
+            .get_device_manager()
+            .await
+            .read()
+            .await
+            .snapshot_device_ids()
+    }
+
+    pub(crate) async fn snapshot_quiesce(&self, deadline: tokio::time::Instant) -> Result<()> {
+        self.monitor.quiesce(deadline).await
+    }
+
+    pub(crate) async fn snapshot_monitor(&self) -> Result<()> {
+        self.monitor.start(&self.sid, self.agent.clone()).await
+    }
+
+    pub(crate) fn snapshot_retire(&self) {
+        self.snapshot_released.cancel();
+        self.cancel_token.cancel();
+    }
+
+    pub(crate) async fn snapshot_release(&self, deadline: tokio::time::Instant) -> Result<()> {
+        self.snapshot_quiesce(deadline).await?;
+        self.snapshot_hypervisor()?
+            .release_snapshot(deadline.into_std())
+            .await?;
+        self.record_stop(0, SystemTime::now(), true).await;
+        // Native release has joined the VMM and every device writer.
+        self.cleanup().await
+    }
+
+    pub(crate) async fn prepare_cold_guest(&self, deadline: tokio::time::Instant) -> Result<()> {
+        self.restore_pending.store(true, Ordering::Release);
+        tokio::time::timeout_at(deadline, self.start()).await??;
+        self.snapshot_quiesce(deadline).await
+    }
+
+    pub(crate) async fn verify_cold_guest(&self, deadline: tokio::time::Instant) -> Result<()> {
+        anyhow::ensure!(
+            self.inner.read().await.state == SandboxState::Running
+                && !self.vmm_exit_confirmed.is_cancelled(),
+            "prepared cold VM has exited"
+        );
+        tokio::time::timeout_at(
+            deadline,
+            self.agent
+                .get_guest_details(agent::GetGuestDetailsRequest::default()),
+        )
+        .await??;
+        Ok(())
+    }
+
+    pub(crate) async fn release_cold_guest(&self, deadline: tokio::time::Instant) -> Result<()> {
+        tokio::time::timeout_at(deadline, self.stop()).await??;
+        anyhow::ensure!(
+            self.vmm_exit_confirmed.is_cancelled(),
+            "cold restore VM exit is unconfirmed"
+        );
+        tokio::time::timeout_at(deadline, self.cleanup()).await?
+    }
+
+    pub(crate) async fn prepare_memory_host(&self, ids: Vec<String>) -> Result<()> {
+        let mut inner = self.inner.write().await;
+        inner.require_memory_restore_target()?;
+        let config = self
+            .sandbox_config
+            .as_ref()
+            .context("missing restore sandbox config")?;
+        self.resource_manager
+            .get_device_manager()
+            .await
+            .write()
+            .await
+            .prepare_snapshot_device_ids(ids)?;
+        self.hypervisor
+            .prepare_vm(
+                &self.sid,
+                config.network_env.netns.clone(),
+                &config.annotations,
+                None,
+            )
+            .await?;
+        let resources = self.prepare_for_start_sandbox(&self.sid, config).await?;
+        self.resource_manager
+            .prepare_before_start_vm(resources)
+            .await?;
+        self.resource_manager
+            .get_device_manager()
+            .await
+            .write()
+            .await
+            .finish_snapshot_device_ids()?;
+        // Failure from this point can leave a partial native instance.
+        inner.vmm_start_attempted = true;
+        Ok(())
+    }
+
+    pub(crate) async fn validate_memory_restore_target(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        tokio::time::timeout_at(deadline, self.inner.read())
+            .await?
+            .require_memory_restore_target()
+    }
+
+    pub(crate) async fn connect_memory_guest(
+        &self,
+        generation: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        self.restore_pending.store(true, Ordering::Release);
+        self.remember_vmm_process().await;
+        let sandbox = self.clone();
+        tokio::spawn(async move {
+            sandbox
+                .finish_vm_exit(sandbox.hypervisor.wait_vm().await)
+                .await;
+        });
+        self.inner.write().await.vmm_exit_watched = true;
+        self.resource_manager.setup_after_memory_restore().await?;
+        let native = self.snapshot_hypervisor()?;
+        native
+            .resume_snapshot(generation, deadline.into_std())
+            .await?;
+        loop {
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "restore transport reset deadline"
+            );
+            if native
+                .finalize_snapshot_restore(deadline.into_std())
+                .await?
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let address = self.hypervisor.get_agent_socket().await?;
+        tokio::time::timeout_at(deadline, self.agent.start(&address)).await??;
+        let mut inner = self.inner.write().await;
+        inner.state = SandboxState::Running;
+        inner.created_at = Some(SystemTime::now());
+        Ok(())
+    }
+
+    pub(crate) async fn activate_memory_guest(&self, deadline: tokio::time::Instant) -> Result<()> {
+        // These helpers normally apply only to templates. MEMORY also needs
+        // fresh entropy and host time before workload cgroups thaw.
+        let mut config = self.snapshot_config().await;
+        config.vm_template.boot_from_template = true;
+        tokio::time::timeout_at(deadline, async {
+            Self::reseed_rng(self.agent.as_ref(), &config).await?;
+            Self::sync_time(self.agent.as_ref(), &config).await?;
+            self.snapshot_monitor().await
+        })
+        .await?
+    }
+
+    pub(crate) async fn verify_memory_guest(
+        &self,
+        tasks: &[common::types::SandboxRestoreTask],
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.inner.read().await.state == SandboxState::Running
+                && !self.vmm_exit_confirmed.is_cancelled(),
+            "prepared MEMORY VM has exited"
+        );
+        for task in tasks {
+            self.agent
+                .verify_container_frozen(agent::ContainerID::new(&task.task_id), deadline)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn memory_info(
+        &self,
+        tasks: Vec<common::types::RestoredSandboxTask>,
+    ) -> Result<common::types::RestoreSandboxInfo> {
+        Ok(common::types::RestoreSandboxInfo {
+            pid: self.hypervisor.get_vmm_master_tid().await?,
+            created_at: self
+                .inner
+                .read()
+                .await
+                .created_at
+                .context("restore has not prepared a VM")?,
+            spec_type_url: String::new(),
+            spec: vec![],
+            tasks,
+        })
+    }
+
+    pub(crate) fn watch_memory_tasks(
+        &self,
+        containers: Arc<dyn ContainerManager>,
+        info: &common::types::RestoreSandboxInfo,
+    ) -> Result<()> {
+        let processes: Vec<_> = info
+            .tasks
+            .iter()
+            .map(|task| ContainerProcess::new(&task.task_id, ""))
+            .collect::<Result<_>>()?;
+        for process in processes {
+            let sandbox = self.clone();
+            let containers = containers.clone();
+            let pid = info.pid;
+            tokio::spawn(async move {
+                if let Err(error) = sandbox.wait_process(containers, process, pid).await {
+                    error!(sl!(), "restored task waiter failed: {:#}", error);
+                }
+            });
+        }
+        Ok(())
+    }
     pub async fn new(
         sid: &str,
         msg_sender: Sender<Message>,
@@ -373,6 +683,8 @@ impl VirtSandbox {
             exit_pending: Arc::new(watch::channel(false).0),
             vmm_exit_confirmed: CancellationToken::new(),
             vmm_process: Arc::new(RwLock::new(None)),
+            snapshot_released: CancellationToken::new(),
+            restore_pending: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -381,6 +693,10 @@ impl VirtSandbox {
     /// for word of one.
     pub fn oom_notifier(&self) -> Arc<CrioOomNotifier> {
         self.oom_notifier.clone()
+    }
+
+    pub(crate) fn restore_pending(&self) -> Arc<AtomicBool> {
+        self.restore_pending.clone()
     }
 
     pub fn get_agent(&self) -> Arc<dyn Agent> {
@@ -1582,7 +1898,7 @@ impl Sandbox for VirtSandbox {
             }
         });
 
-        self.monitor.start(id, self.agent.clone());
+        self.monitor.start(id, self.agent.clone()).await?;
         self.save().await.context("save state")?;
 
         Ok(())
@@ -1660,6 +1976,7 @@ impl Sandbox for VirtSandbox {
             pid: std::process::id(),
             state,
             info: std::collections::HashMap::new(),
+            extra: None,
             created_at: inner.created_at,
         })
     }
@@ -1689,8 +2006,13 @@ impl Sandbox for VirtSandbox {
         // Both teardown paths reach this, and the loser would ask an already
         // reaped hypervisor to stop.
         let _stopping = self.stopping.lock().await;
+        // Prepared task waiters cannot publish an exit until activation commits.
+        // Stop retires those subscriptions before disconnecting the Guest.
+        if self.restore_pending.load(Ordering::Acquire) {
+            self.snapshot_retire();
+        }
 
-        let (state, vmm_start_attempted, vmm_exit_watched) = {
+        let (state, vmm_start_attempted, mut vmm_exit_watched) = {
             let sandbox_inner = self.inner.read().await;
             (
                 sandbox_inner.state,
@@ -1716,6 +2038,18 @@ impl Sandbox for VirtSandbox {
         }
 
         if state == SandboxState::Init {
+            // start_vm may have created the child before returning an error.
+            if !vmm_exit_watched {
+                self.remember_vmm_process().await;
+                let sandbox = self.clone();
+                tokio::spawn(async move {
+                    sandbox
+                        .finish_vm_exit(sandbox.hypervisor.wait_vm().await)
+                        .await;
+                });
+                self.inner.write().await.vmm_exit_watched = true;
+                vmm_exit_watched = true;
+            }
             let confirmed = self.stop_vm(vmm_exit_watched).await;
             self.record_stop(if confirmed { 0 } else { 255 }, SystemTime::now(), false)
                 .await;
@@ -1897,7 +2231,14 @@ impl Sandbox for VirtSandbox {
         } else {
             None
         };
-        let exit_status = cm.wait_process(&process_id).await?;
+        let exit_status = tokio::select! {
+            biased;
+            _ = self.snapshot_released.cancelled() => return Ok(()),
+            result = cm.wait_process(&process_id) => result?,
+        };
+        if self.snapshot_released.is_cancelled() {
+            return Ok(());
+        }
         info!(sl!(), "container process exited with {:?}", exit_status);
 
         let cid = process_id.container_id();
@@ -2190,6 +2531,8 @@ impl Persist for VirtSandbox {
             exit_pending: Arc::new(watch::channel(false).0),
             vmm_exit_confirmed,
             vmm_process: Arc::new(RwLock::new(None)),
+            snapshot_released: CancellationToken::new(),
+            restore_pending: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -2245,6 +2588,23 @@ mod pending_exit_tests {
 
 #[cfg(test)]
 mod stop_vm_tests {
+    #[test]
+    fn checkpoint_memory_restore_requires_fresh_target() {
+        use super::{SandboxInner, SandboxState};
+        for (state, attempted, valid) in [
+            (SandboxState::Init, false, true),
+            (SandboxState::Init, true, false),
+            (SandboxState::Running, true, false),
+            (SandboxState::Stopped, true, false),
+        ] {
+            let mut inner = SandboxInner::new();
+            inner.state = state;
+            inner.vmm_start_attempted = attempted;
+            assert_eq!(inner.require_memory_restore_target().is_ok(), valid);
+            assert_eq!(inner.state, state);
+            assert_eq!(inner.vmm_start_attempted, attempted);
+        }
+    }
     use super::*;
     use std::sync::atomic::AtomicUsize;
 

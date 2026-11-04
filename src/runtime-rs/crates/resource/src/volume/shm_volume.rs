@@ -34,6 +34,9 @@ impl ShmVolume {
 
 #[async_trait]
 impl Volume for ShmVolume {
+    fn snapshot_mount(&self) -> Result<Option<crate::snapshot::SnapshotMount>> {
+        Ok(None)
+    }
     fn get_volume_mount(&self) -> anyhow::Result<Vec<oci::Mount>> {
         Ok(vec![self.mount.clone()])
     }

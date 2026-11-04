@@ -63,7 +63,6 @@ use nix::mount::MsFlags;
 use nix::sys::{stat, statfs};
 use nix::unistd::{self, Pid};
 use rustjail::process::ProcessOperations;
-#[cfg(all(test, not(target_arch = "powerpc64")))]
 use std::os::fd::AsRawFd;
 
 #[cfg(target_arch = "s390x")]
@@ -198,6 +197,64 @@ fn same<E>(e: E) -> E {
     e
 }
 
+fn freezer_deadline(context: &TtrpcContext) -> tokio::time::Instant {
+    let budget = if context.timeout_nano > 0 {
+        Duration::from_nanos(context.timeout_nano as u64).min(Duration::from_secs(300))
+    } else {
+        Duration::from_secs(60)
+    };
+    tokio::time::Instant::now() + budget
+}
+
+fn freezer_timeout() -> ttrpc::Error {
+    ttrpc::Error::RpcStatus(ttrpc::get_status(
+        ttrpc::Code::DEADLINE_EXCEEDED,
+        "guest freezer completion deadline expired",
+    ))
+}
+
+fn filesystem_sync_timeout() -> ttrpc::Error {
+    ttrpc::Error::RpcStatus(ttrpc::get_status(
+        ttrpc::Code::DEADLINE_EXCEEDED,
+        "guest filesystem writeback deadline expired",
+    ))
+}
+
+async fn confirm_freezer(
+    manager: Arc<dyn rustjail::cgroups::Manager + Send + Sync>,
+    expected: FreezerState,
+    deadline: tokio::time::Instant,
+) -> ttrpc::Result<()> {
+    let mut poll = tokio::time::interval(Duration::from_millis(1));
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(freezer_timeout());
+        }
+        let manager = manager.clone();
+        let state = tokio::time::timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || manager.freezer_state()),
+        )
+        .await
+        .map_err(|_| freezer_timeout())?
+        .map_ttrpc_err(same)?
+        .map_ttrpc_err(same)?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(freezer_timeout());
+        }
+        if matches!(
+            (&state, &expected),
+            (FreezerState::Frozen, FreezerState::Frozen)
+                | (FreezerState::Thawed, FreezerState::Thawed)
+        ) {
+            return Ok(());
+        }
+        tokio::time::timeout_at(deadline, poll.tick())
+            .await
+            .map_err(|_| freezer_timeout())?;
+    }
+}
+
 trait ResultToTtrpcResult<T, E: Debug>: Sized {
     fn map_ttrpc_err<R: Debug>(self, msg_builder: impl FnOnce(E) -> R) -> ttrpc::Result<T>;
     fn map_ttrpc_err_do(self, doer: impl FnOnce(&E)) -> ttrpc::Result<T> {
@@ -236,6 +293,7 @@ impl_ttrpc_result_simple!(
     nix::errno::Errno,
     tokio::time::error::Elapsed,
     tokio::task::JoinError,
+    tokio::sync::AcquireError,
     i32,
     std::io::Error,
 );
@@ -255,9 +313,52 @@ pub struct AgentService {
     sandbox: Arc<Mutex<Sandbox>>,
     init_mode: bool,
     oma: Option<mem_agent::agent::MemAgent>,
+    filesystem_sync: Arc<tokio::sync::Semaphore>,
 }
 
 impl AgentService {
+    async fn set_container_freezer(
+        &self,
+        container_id: String,
+        frozen: bool,
+        deadline: tokio::time::Instant,
+    ) -> ttrpc::Result<()> {
+        let sandbox = self.sandbox.clone();
+        // A systemd call or cgroup write can block. Keep the job owned after a
+        // caller timeout; the host then fences the uncertain source. A queued
+        // job must check its budget after obtaining the sandbox lock, before
+        // writing a freezer target.
+        let effect = tokio::task::spawn_blocking(move || {
+            let mut sandbox = sandbox.blocking_lock();
+            if tokio::time::Instant::now() >= deadline {
+                return Err(freezer_timeout());
+            }
+            let ctr = sandbox
+                .get_container(&container_id)
+                .map_ttrpc_err(ttrpc::Code::INVALID_ARGUMENT, "invalid container id")?;
+            if frozen {
+                ctr.pause().map_ttrpc_err(same)?;
+            } else {
+                ctr.resume().map_ttrpc_err(same)?;
+            }
+            Ok::<_, ttrpc::Error>(ctr.cgroup_manager.clone())
+        });
+        let manager = tokio::time::timeout_at(deadline, effect)
+            .await
+            .map_err(|_| freezer_timeout())?
+            .map_ttrpc_err(same)??;
+        confirm_freezer(
+            manager,
+            if frozen {
+                FreezerState::Frozen
+            } else {
+                FreezerState::Thawed
+            },
+            deadline,
+        )
+        .await
+    }
+
     #[instrument]
     async fn do_create_container(
         &self,
@@ -1111,13 +1212,12 @@ impl agent_ttrpc::AgentService for AgentService {
         req: protocols::agent::PauseContainerRequest,
     ) -> ttrpc::Result<protocols::empty::Empty> {
         trace_rpc_call!(ctx, "pause_container", req);
-        is_allowed(&req).await?;
-
-        let mut sandbox = self.sandbox.lock().await;
-        let ctr = sandbox
-            .get_container(&req.container_id)
-            .map_ttrpc_err(ttrpc::Code::INVALID_ARGUMENT, "invalid container id")?;
-        ctr.pause().map_ttrpc_err(same)?;
+        let deadline = freezer_deadline(ctx);
+        tokio::time::timeout_at(deadline, is_allowed(&req))
+            .await
+            .map_err(|_| freezer_timeout())??;
+        self.set_container_freezer(req.container_id, true, deadline)
+            .await?;
         Ok(Empty::new())
     }
 
@@ -1127,13 +1227,101 @@ impl agent_ttrpc::AgentService for AgentService {
         req: protocols::agent::ResumeContainerRequest,
     ) -> ttrpc::Result<protocols::empty::Empty> {
         trace_rpc_call!(ctx, "resume_container", req);
-        is_allowed(&req).await?;
+        let deadline = freezer_deadline(ctx);
+        tokio::time::timeout_at(deadline, is_allowed(&req))
+            .await
+            .map_err(|_| freezer_timeout())??;
+        self.set_container_freezer(req.container_id, false, deadline)
+            .await?;
+        Ok(Empty::new())
+    }
 
-        let mut sandbox = self.sandbox.lock().await;
-        let ctr = sandbox
-            .get_container(&req.container_id)
-            .map_ttrpc_err(ttrpc::Code::INVALID_ARGUMENT, "invalid container id")?;
-        ctr.resume().map_ttrpc_err(same)?;
+    async fn sync_filesystem(
+        &self,
+        ctx: &TtrpcContext,
+        req: protocols::agent::SyncFilesystemRequest,
+    ) -> ttrpc::Result<Empty> {
+        trace_rpc_call!(ctx, "sync_filesystem", req);
+        let deadline = freezer_deadline(ctx);
+        tokio::time::timeout_at(deadline, is_allowed(&req))
+            .await
+            .map_err(|_| filesystem_sync_timeout())??;
+        let permit =
+            tokio::time::timeout_at(deadline, self.filesystem_sync.clone().acquire_owned())
+                .await
+                .map_err(|_| filesystem_sync_timeout())?
+                .map_ttrpc_err(same)?;
+        let job = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            use std::os::unix::fs::OpenOptionsExt;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(filesystem_sync_timeout());
+            }
+            let root = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                .open(KATA_GUEST_SHARE_DIR.trim_end_matches('/'))
+                .map_ttrpc_err(same)?;
+            let filesystem = statfs::fstatfs(&root).map_ttrpc_err(same)?;
+            if filesystem.filesystem_type() != statfs::FUSE_SUPER_MAGIC {
+                return Err(ttrpc::Error::RpcStatus(ttrpc::get_status(
+                    ttrpc::Code::FAILED_PRECONDITION,
+                    "snapshot writeback requires the shared virtiofs filesystem",
+                )));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(filesystem_sync_timeout());
+            }
+            if unsafe { libc::syncfs(root.as_raw_fd()) } != 0 {
+                return Err(io::Error::last_os_error()).map_ttrpc_err(same);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(filesystem_sync_timeout());
+            }
+            Ok(Empty::new())
+        });
+        // The job retains its descriptor after a caller timeout. A failed
+        // writeback cannot authorize a filesystem-only checkpoint candidate.
+        tokio::time::timeout_at(deadline, job)
+            .await
+            .map_err(|_| filesystem_sync_timeout())?
+            .map_ttrpc_err(same)?
+    }
+
+    async fn verify_container_frozen(
+        &self,
+        ctx: &TtrpcContext,
+        req: protocols::agent::VerifyContainerFrozenRequest,
+    ) -> ttrpc::Result<Empty> {
+        trace_rpc_call!(ctx, "verify_container_frozen", req);
+        let deadline = freezer_deadline(ctx);
+        tokio::time::timeout_at(deadline, is_allowed(&req))
+            .await
+            .map_err(|_| freezer_timeout())??;
+        let manager = {
+            let mut sandbox = tokio::time::timeout_at(deadline, self.sandbox.lock())
+                .await
+                .map_err(|_| freezer_timeout())?;
+            sandbox
+                .get_container(&req.container_id)
+                .map_ttrpc_err(ttrpc::Code::NOT_FOUND, "restored container not found")?
+                .cgroup_manager
+                .clone()
+        };
+        let state = tokio::time::timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || manager.freezer_state()),
+        )
+        .await
+        .map_err(|_| freezer_timeout())?
+        .map_ttrpc_err(same)?
+        .map_ttrpc_err(same)?;
+        if !matches!(state, FreezerState::Frozen) {
+            return Err(ttrpc::Error::RpcStatus(ttrpc::get_status(
+                ttrpc::Code::FAILED_PRECONDITION,
+                "restored workload cgroup is not frozen",
+            )));
+        }
         Ok(Empty::new())
     }
 
@@ -2132,6 +2320,7 @@ pub async fn start(
         sandbox: s,
         init_mode,
         oma,
+        filesystem_sync: Arc::new(tokio::sync::Semaphore::new(1)),
     });
     let aservice = agent_ttrpc::create_agent_service(Arc::new(*agent_service));
 
@@ -2840,6 +3029,41 @@ mod tests {
         }
     }
 
+    struct FreezerCompletionManager(bool);
+
+    impl rustjail::cgroups::Manager for FreezerCompletionManager {
+        fn freezer_state(&self) -> Result<FreezerState> {
+            Ok(if self.0 {
+                FreezerState::Frozen
+            } else {
+                FreezerState::Thawed
+            })
+        }
+        fn name(&self) -> &str {
+            "freezer completion fixture"
+        }
+    }
+
+    #[tokio::test]
+    async fn freezer_completion_checks_actual_state_and_deadline() {
+        let frozen = Arc::new(FreezerCompletionManager(true));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        confirm_freezer(frozen.clone(), FreezerState::Frozen, deadline)
+            .await
+            .unwrap();
+        let expired = tokio::time::Instant::now();
+        let error = confirm_freezer(frozen, FreezerState::Frozen, expired)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ttrpc::Error::RpcStatus(status) if status.code() == ttrpc::Code::DEADLINE_EXCEEDED)
+        );
+        let thawed = Arc::new(FreezerCompletionManager(false));
+        confirm_freezer(thawed, FreezerState::Thawed, deadline)
+            .await
+            .unwrap();
+    }
+
     fn create_dummy_opts() -> CreateOpts {
         let start = SystemTime::now();
         let since_the_epoch = start
@@ -2913,6 +3137,7 @@ mod tests {
             sandbox: Arc::new(Mutex::new(sandbox)),
             init_mode: true,
             oma: None,
+            filesystem_sync: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 
         let state = Arc::new(MetricsState::default());
@@ -3028,6 +3253,7 @@ mod tests {
             sandbox: Arc::new(Mutex::new(sandbox)),
             init_mode: true,
             oma: None,
+            filesystem_sync: Arc::new(tokio::sync::Semaphore::new(1)),
         });
 
         let req = protocols::agent::UpdateInterfaceRequest::default();
@@ -3046,6 +3272,7 @@ mod tests {
             sandbox: Arc::new(Mutex::new(sandbox)),
             init_mode: true,
             oma: None,
+            filesystem_sync: Arc::new(tokio::sync::Semaphore::new(1)),
         });
 
         let req = protocols::agent::UpdateRoutesRequest::default();
@@ -3064,6 +3291,7 @@ mod tests {
             sandbox: Arc::new(Mutex::new(sandbox)),
             init_mode: true,
             oma: None,
+            filesystem_sync: Arc::new(tokio::sync::Semaphore::new(1)),
         });
 
         let req = protocols::agent::AddARPNeighborsRequest::default();
@@ -3203,6 +3431,7 @@ mod tests {
                 sandbox: Arc::new(Mutex::new(sandbox)),
                 init_mode: true,
                 oma: None,
+                filesystem_sync: Arc::new(tokio::sync::Semaphore::new(1)),
             });
 
             let result = agent_service
@@ -3687,6 +3916,7 @@ OtherField:other
             sandbox: Arc::new(Mutex::new(sandbox)),
             init_mode: true,
             oma: None,
+            filesystem_sync: Arc::new(tokio::sync::Semaphore::new(1)),
         });
 
         let ctx = mk_ttrpc_context();
@@ -3896,6 +4126,7 @@ COMMIT
             sandbox: Arc::new(Mutex::new(sandbox)),
             init_mode: true,
             oma: None,
+            filesystem_sync: Arc::new(tokio::sync::Semaphore::new(1)),
         });
 
         let svc1 = agent_service.clone();
@@ -4415,6 +4646,7 @@ COMMIT
             sandbox: Arc::new(Mutex::new(sandbox)),
             init_mode: true,
             oma: None,
+            filesystem_sync: Arc::new(tokio::sync::Semaphore::new(1)),
         });
 
         // Fire stats_container; get_stats() will block on the blocking thread pool.

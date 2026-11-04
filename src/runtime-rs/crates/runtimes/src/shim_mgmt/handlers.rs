@@ -11,6 +11,7 @@ use crate::shim_metrics::get_shim_metrics;
 use agent::ResizeVolumeRequest;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
+use common::snapshot::operation::OperationGate;
 use common::Sandbox;
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, Method, Request, Response, StatusCode};
@@ -25,6 +26,37 @@ use shim_interface::shim_mgmt::{
 // main router for response, this works as a multiplexer on
 // http arrival which invokes the corresponding handler function
 pub(crate) async fn handler_mux(
+    sandbox: Arc<dyn Sandbox>,
+    operation_gate: Arc<OperationGate>,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>> {
+    let mutating = matches!(
+        (req.method(), req.uri().path()),
+        (
+            &Method::PUT,
+            IP_TABLE_URL | IP6_TABLE_URL | AGENT_POLICY_URL
+        ) | (&Method::POST, DIRECT_VOLUME_RESIZE_URL)
+    );
+    let mutation = if mutating {
+        match operation_gate.mutation() {
+            Ok(permit) => Some(permit),
+            Err(error) => {
+                return Ok(Response::builder()
+                    .status(StatusCode::CONFLICT)
+                    .body(Full::new(Bytes::from(error.to_string())))?)
+            }
+        }
+    } else {
+        None
+    };
+    let result = dispatch(sandbox, req).await;
+    if let Some(permit) = mutation {
+        permit.complete(&result);
+    }
+    result
+}
+
+async fn dispatch(
     sandbox: Arc<dyn Sandbox>,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>> {

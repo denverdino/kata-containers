@@ -44,6 +44,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "hypervisor",
+ "kata-sys-util",
  "kata-types",
  "logging",
  "nix 0.31.3",
@@ -1105,6 +1107,9 @@ dependencies = [
  "resource",
  "rstest",
  "runtime-spec",
+ "safe-path",
+ "serde",
+ "serde_json",
  "slog",
  "slog-scope",
  "strum 0.24.1",
@@ -1240,8 +1245,7 @@ dependencies = [
 [[package]]
 name = "containerd-shim-protos"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f714d7ff4f5e9d5f9b57d27152d70c8cab6639284e5c4f7dfaca774a7b94fa52"
+source = "git+https://github.com/Apokleos/rust-extensions?rev=8515b391aeac177288d1c9f7940b671e401a27d2#8515b391aeac177288d1c9f7940b671e401a27d2"
 dependencies = [
  "async-trait",
  "protobuf",
@@ -6451,6 +6455,7 @@ dependencies = [
  "nix 0.31.3",
  "oci-spec 0.10.0",
  "persist",
+ "procfs 0.12.0",
  "rand 0.10.1",
  "rstest",
  "rtnetlink",
@@ -6459,6 +6464,7 @@ dependencies = [
  "serde_json",
  "slog",
  "slog-scope",
+ "tar",
  "tempfile",
  "test-utils",
  "tests_utils",
@@ -6466,6 +6472,7 @@ dependencies = [
  "tracing",
  "uuid 0.4.0",
  "walkdir",
+ "xattr 0.2.3",
 ]
 
 [[package]]
@@ -7274,9 +7281,12 @@ dependencies = [
  "kata-types",
  "logging",
  "persist",
+ "protobuf",
+ "protocols",
  "runtimes",
  "slog",
  "slog-scope",
+ "tempfile",
  "tokio",
  "ttrpc",
 ]
@@ -8830,9 +8840,11 @@ dependencies = [
  "sendfd",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "slog",
  "slog-scope",
  "strum 0.24.1",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-util",

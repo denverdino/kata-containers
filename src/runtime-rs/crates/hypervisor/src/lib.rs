@@ -35,6 +35,7 @@ pub mod qemu;
 pub mod remote;
 pub mod selinux;
 pub use kernel_param::Param;
+pub mod snapshot;
 pub mod utils;
 use std::{collections::HashMap, path::PathBuf};
 
@@ -133,8 +134,17 @@ pub struct MemoryConfig {
     pub probe: bool,
 }
 
+/// A native request may still own resources or have taken effect. Callers
+/// must retain their operation fence until supervised teardown/reconciliation.
+#[derive(Debug, thiserror::Error)]
+#[error("native snapshot outcome is unknown: {0}; shim teardown required")]
+pub struct SnapshotOutcomeUnknown(pub String);
+
 #[async_trait]
 pub trait Hypervisor: std::fmt::Debug + Send + Sync {
+    fn snapshot_control(&self) -> Option<&dyn snapshot::SnapshotHypervisor> {
+        None
+    }
     // vm manager
     async fn prepare_vm(
         &self,

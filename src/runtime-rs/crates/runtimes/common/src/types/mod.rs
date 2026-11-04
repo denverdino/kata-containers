@@ -13,6 +13,7 @@ pub mod utils;
 use std::{
     collections::{hash_map::RandomState, HashMap},
     fmt,
+    time::SystemTime,
 };
 
 use crate::SandboxNetworkEnv;
@@ -155,6 +156,8 @@ pub enum SandboxRequest {
     SandboxStatus(SandboxStatusRequest),
     Ping(SandboxID),
     ShutdownSandbox(SandboxID),
+    CheckpointSandbox(CheckpointSandboxRequest),
+    RestoreSandbox(Box<RestoreSandboxRequest>),
 }
 
 /// Response: sandbox response to shim
@@ -169,6 +172,68 @@ pub enum SandboxResponse {
     SandboxStatus(SandboxStatusInfo),
     Ping,
     ShutdownSandbox,
+    CheckpointSandbox,
+    RestoreSandbox(RestoreSandboxInfo),
+}
+
+#[derive(Clone, Debug)]
+pub struct SandboxCheckpointTask {
+    pub checkpoint_key: String,
+    pub task_id: String,
+    // Resolved by the runtime container manager before tasks are frozen. This
+    // is runtime-local metadata and is not part of the Sandbox API.
+    pub rootfs_device_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckpointSandboxRequest {
+    pub sandbox_id: String,
+    pub output_path: String,
+    pub tasks: Vec<SandboxCheckpointTask>,
+    pub options: HashMap<String, String>,
+    // Derived from the transport context. It is not a Sandbox API field.
+    pub operation_deadline: Option<tokio::time::Instant>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SandboxRestoreTask {
+    pub checkpoint_key: String,
+    pub task_id: String,
+    pub bundle: String,
+    pub terminal: bool,
+    pub stdin: Option<String>,
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
+    pub options_type_url: String,
+    pub options: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RestoreSandboxRequest {
+    pub sandbox_config: SandboxConfig,
+    pub checkpoint_path: String,
+    pub options: HashMap<String, String>,
+    pub tasks: Vec<SandboxRestoreTask>,
+    // Derived from the transport context. It is not a Sandbox API field.
+    pub operation_deadline: Option<tokio::time::Instant>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoredSandboxTask {
+    pub checkpoint_key: String,
+    pub task_id: String,
+    pub rootfs_device_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreSandboxInfo {
+    pub pid: u32,
+    pub created_at: SystemTime,
+    pub spec_type_url: String,
+    pub spec: Vec<u8>,
+    pub tasks: Vec<RestoredSandboxTask>,
 }
 
 #[derive(Clone, Debug)]
@@ -223,6 +288,8 @@ pub struct SandboxStatusInfo {
     pub sandbox_id: String,
     pub pid: u32,
     pub state: String,
+    pub info: HashMap<String, String>,
+    pub extra: Option<protobuf::well_known_types::any::Any>,
     pub created_at: Option<std::time::SystemTime>,
     pub exited_at: Option<std::time::SystemTime>,
 }
@@ -233,6 +300,7 @@ pub struct SandboxStatus {
     pub pid: u32,
     pub state: String,
     pub info: std::collections::HashMap<String, String>,
+    pub extra: Option<protobuf::well_known_types::any::Any>,
     pub created_at: Option<std::time::SystemTime>,
 }
 

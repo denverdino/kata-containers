@@ -33,17 +33,20 @@ libc = { workspace = true }
 netns-rs = { workspace = true }
 nix = { workspace = true }
 oci-spec = { workspace = true }
+procfs = { workspace = true }
 rand = { workspace = true }
 scopeguard = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 slog = { workspace = true }
 slog-scope = { workspace = true }
+tar = { workspace = true }
 tempfile = { workspace = true }
 tokio = { features = ["process", "time"], workspace = true }
 tracing = { workspace = true }
 uuid = { features = ["v4"], version = "0.4" }
 walkdir = "2.5.0"
+xattr = "0.2.3"
 
 ## Dependencies from `rust-netlink`
 ## 0.30+ parses IFLA_INET6_CONF on kernels 6.17+ (240-byte blob; DEVCONF_FORCE_FORWARDING).

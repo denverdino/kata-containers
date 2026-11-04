@@ -164,6 +164,8 @@ impl<F: AsyncFileSystem + Sync> Server<F> {
             x if x == Opcode::Statfs as u32 => self.statfs(ctx),
             x if x == Opcode::Release as u32 => self.release(ctx),
             x if x == Opcode::Fsync as u32 => self.async_fsync(ctx).await,
+            #[cfg(target_os = "linux")]
+            x if x == Opcode::Syncfs as u32 => self.syncfs(ctx),
             x if x == Opcode::Setxattr as u32 => self.setxattr(ctx),
             x if x == Opcode::Getxattr as u32 => self.getxattr(ctx),
             x if x == Opcode::Listxattr as u32 => self.listxattr(ctx),

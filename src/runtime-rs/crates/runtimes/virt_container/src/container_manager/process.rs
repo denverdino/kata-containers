@@ -13,6 +13,7 @@ use awaitgroup::{WaitGroup, Worker as WaitGroupWorker};
 use common::types::{ContainerProcess, ProcessExitStatus, ProcessStateInfo, ProcessStatus, PID};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{watch, RwLock};
+use tokio_util::sync::CancellationToken;
 
 use super::container::Container;
 use super::io::{BinaryLogger, ContainerIo, PassfdIo, ShimIo};
@@ -26,6 +27,7 @@ const UNKNOWN_EXIT_STATUS: i32 = 255;
 pub type ProcessWatcher = (
     Option<watch::Receiver<bool>>,
     Arc<RwLock<ProcessExitStatus>>,
+    CancellationToken,
 );
 
 #[derive(Debug, PartialEq)]
@@ -77,6 +79,9 @@ pub struct Process {
 
     // io streams using vsock fd passthrough feature
     pub passfd_io: Option<PassfdIo>,
+    pub(super) retired: CancellationToken,
+    pub(super) exit_gate: Arc<RwLock<()>>,
+    io_jobs: tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 fn open_fifo(path: &str, is_read: bool, is_write: bool) -> Result<File> {
@@ -134,6 +139,9 @@ impl Process {
             exit_watcher_rx: Some(receiver),
             exit_watcher_tx: Some(sender),
             passfd_io: None,
+            retired: CancellationToken::new(),
+            exit_gate: Arc::new(RwLock::new(())),
+            io_jobs: tokio::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -325,16 +333,23 @@ impl Process {
 
         info!(self.logger, "run_io_copy[{}] starts", io_name);
         let logger = self.logger.new(o!("io_name" => io_name.clone()));
+        let retired = self.retired.clone();
 
-        tokio::spawn(async move {
-            match tokio::io::copy(&mut reader, &mut writer).await {
-                Err(e) => {
+        let job = tokio::spawn(async move {
+            let copied = tokio::select! {
+                biased;
+                _ = retired.cancelled() => None,
+                result = tokio::io::copy(&mut reader, &mut writer) => Some(result),
+            };
+            match copied {
+                None => {}
+                Some(Err(e)) => {
                     warn!(
                         logger,
                         "run_io_copy[{}]: failed to copy stream: {}", io_name, e
                     );
                 }
-                Ok(length) => {
+                Some(Ok(length)) => {
                     info!(
                         logger,
                         "run_io_copy[{}]: stop to copy stream length {}", io_name, length
@@ -363,6 +378,7 @@ impl Process {
                 w.done()
             }
         });
+        self.io_jobs.lock().await.push(job);
 
         Ok(())
     }
@@ -383,11 +399,17 @@ impl Process {
         let exit_status = self.exit_status.clone();
         let exit_notifier = self.exit_watcher_tx.take();
         let status = self.status.clone();
+        let retired = self.retired.clone();
+        let exit_gate = self.exit_gate.clone();
 
-        tokio::spawn(async move {
+        let job = tokio::spawn(async move {
             // wait on all of the container's io stream terminated
             info!(logger, "begin wait group io");
-            wg.wait().await;
+            tokio::select! {
+                biased;
+                _ = retired.cancelled() => return,
+                _ = wg.wait() => {}
+            }
             info!(logger, "end wait group for io");
 
             if let Some(binary_logger) = binary_logger {
@@ -401,7 +423,20 @@ impl Process {
             info!(logger, "begin wait process");
             // If wait_process fails (e.g., VM died), we still set status to Stopped
             // This ensures that subsequent Kill() calls see the process as already stopped and return success.
-            let exit_code = match agent.wait_process(req).await {
+            let response = tokio::select! {
+                biased;
+                _ = retired.cancelled() => return,
+                response = agent.wait_process(req) => response,
+            };
+            let _publication = tokio::select! {
+                biased;
+                _ = retired.cancelled() => return,
+                guard = exit_gate.read() => guard,
+            };
+            if retired.is_cancelled() {
+                return;
+            }
+            let exit_code = match response {
                 Ok(ret) => {
                     info!(logger, "end wait process exit code {}", ret.status);
                     ret.status
@@ -441,11 +476,36 @@ impl Process {
             drop(exit_notifier);
             info!(logger, "end io wait thread");
         });
+        self.io_jobs.lock().await.push(job);
         Ok(())
     }
 
     pub fn fetch_exit_watcher(&self) -> Result<ProcessWatcher> {
-        Ok((self.exit_watcher_rx.clone(), self.exit_status.clone()))
+        Ok((
+            self.exit_watcher_rx.clone(),
+            self.exit_status.clone(),
+            self.retired.clone(),
+        ))
+    }
+
+    pub(super) fn has_binary_logger(&self) -> bool {
+        self.stdout.as_deref().is_some_and(is_binary_stdio)
+            || self.stderr.as_deref().is_some_and(is_binary_stdio)
+    }
+
+    pub(super) async fn retire_snapshot(&self, deadline: tokio::time::Instant) -> Result<()> {
+        self.retired.cancel();
+        let mut jobs = tokio::time::timeout_at(deadline, self.io_jobs.lock())
+            .await
+            .context("waiting for source IO ownership")?;
+        while let Some(job) = jobs.last_mut() {
+            let joined = tokio::time::timeout_at(deadline, job)
+                .await
+                .context("joining retired source IO")?;
+            jobs.pop();
+            joined.context("source IO task failed")?;
+        }
+        Ok(())
     }
 
     pub async fn state(&self) -> Result<ProcessStateInfo> {

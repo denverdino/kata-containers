@@ -41,6 +41,10 @@ pub enum RngDeviceError {
     /// The device manager errors.
     #[error("DeviceManager error: {0}")]
     DeviceManager(#[source] DeviceMgrError),
+
+    /// Snapshot device inventory or transport state is incompatible.
+    #[error("rng snapshot state is incompatible: {0}")]
+    Snapshot(#[source] virtio::Error),
 }
 
 /// Configuration information for a virtio-rng device.
@@ -171,6 +175,77 @@ impl Default for RngDeviceMgr {
         RngDeviceMgr {
             info_list: DeviceConfigInfos::new(),
         }
+    }
+}
+
+/// RNG inventory and negotiated MMIO queue state, excluding host entropy state.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct RngDeviceMgrState {
+    /// Configured entropy devices with guest-negotiated and MMIO queue state.
+    pub devices: Vec<super::persist::VirtioDevState<RngDeviceConfigInfo>>,
+}
+
+impl<'a> dbs_snapshot::Persist<'a> for RngDeviceMgr {
+    type State = RngDeviceMgrState;
+    type SaveArgs = ();
+    type RestoreArgs = ();
+    type Error = RngDeviceError;
+
+    fn save_state(&mut self, _: ()) -> std::result::Result<Self::State, Self::Error> {
+        use crate::address_space_manager::GuestAddressSpaceImpl;
+        let mut devices = Vec::new();
+        for info in self.info_list.iter() {
+            let device = info
+                .device
+                .as_ref()
+                .ok_or(RngDeviceError::Snapshot(virtio::Error::InvalidInput))?;
+            let (device_info, transport) =
+                super::persist::save_device_state::<Rng<GuestAddressSpaceImpl>>(device, ())
+                    .map_err(RngDeviceError::Snapshot)?;
+            devices.push(super::persist::VirtioDevState {
+                config: info.config.clone(),
+                device_info,
+                transport,
+            });
+        }
+        Ok(RngDeviceMgrState { devices })
+    }
+
+    fn restore_state(
+        &mut self,
+        state: &Self::State,
+        _: (),
+    ) -> std::result::Result<(), Self::Error> {
+        use crate::address_space_manager::GuestAddressSpaceImpl;
+        if state.devices.len() != self.info_list.len() {
+            return Err(RngDeviceError::Snapshot(virtio::Error::InvalidInput));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for saved in &state.devices {
+            let info = self
+                .info_list
+                .iter()
+                .find(|info| info.config.src == saved.config.src)
+                .ok_or(RngDeviceError::Snapshot(virtio::Error::InvalidInput))?;
+            if !seen.insert(&saved.config.src)
+                || info.config.use_shared_irq.unwrap_or(USE_SHARED_IRQ)
+                    != saved.config.use_shared_irq.unwrap_or(USE_SHARED_IRQ)
+                || info.config.use_generic_irq.unwrap_or(USE_GENERIC_IRQ)
+                    != saved.config.use_generic_irq.unwrap_or(USE_GENERIC_IRQ)
+            {
+                return Err(RngDeviceError::Snapshot(virtio::Error::InvalidInput));
+            }
+            super::persist::restore_device_state::<Rng<GuestAddressSpaceImpl>>(
+                info.device
+                    .as_ref()
+                    .ok_or(RngDeviceError::Snapshot(virtio::Error::InvalidInput))?,
+                &saved.device_info,
+                &saved.transport,
+                (),
+            )
+            .map_err(RngDeviceError::Snapshot)?;
+        }
+        Ok(())
     }
 }
 

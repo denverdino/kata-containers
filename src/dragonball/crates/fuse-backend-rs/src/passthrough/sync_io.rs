@@ -351,6 +351,7 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
     fn destroy(&self) {
         self.handle_map.clear();
         self.inode_map.clear();
+        self.syncfs_filesystems.write().unwrap().clear();
 
         if let Err(e) = self.import() {
             error!("fuse: failed to destroy instance, {:?}", e);
@@ -1080,6 +1081,44 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
         let data = self.get_data(handle, inode, libc::O_RDONLY)?;
         let fd = data.borrow_fd();
         sync_fd(&fd, datasync)
+    }
+
+    fn syncfs(&self, _ctx: &Context) -> io::Result<()> {
+        let filesystems: Vec<_> = self
+            .syncfs_filesystems
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(device, file)| (*device, file.clone()))
+            .collect();
+        if filesystems.is_empty() {
+            return Err(ebadf());
+        }
+        for (device, file) in filesystems {
+            let file = match file {
+                SyncfsFile::Ready(file) => file,
+                SyncfsFile::Path(file) => {
+                    let reopened = Arc::new(reopen_fd_through_proc(
+                        file.as_ref(),
+                        libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                        &self.proc_self_fd,
+                    )?);
+                    let mut filesystems = self.syncfs_filesystems.write().unwrap();
+                    match filesystems.get(&device) {
+                        Some(SyncfsFile::Ready(file)) => file.clone(),
+                        _ => {
+                            filesystems.insert(device, SyncfsFile::Ready(reopened.clone()));
+                            reopened
+                        }
+                    }
+                }
+            };
+            // Safe: every descriptor passed here is non-O_PATH and stays owned.
+            if unsafe { libc::syncfs(file.as_raw_fd()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
 
     fn fsyncdir(

@@ -10,5 +10,5 @@
 //! To call services in a RESTful convention, use the client
 //! from libs/shim-interface library
 
-mod handlers;
+pub(crate) mod handlers;
 pub mod server;

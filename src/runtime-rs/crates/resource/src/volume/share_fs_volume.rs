@@ -419,6 +419,7 @@ impl VolumeManager {
 }
 
 impl ShareFsVolume {
+    #[cfg(test)]
     pub(crate) async fn new(
         share_fs: &Option<Arc<dyn ShareFs>>,
         m: &oci::Mount,
@@ -427,6 +428,18 @@ impl ShareFsVolume {
         agent: Arc<dyn Agent>,
         volume_manager: Arc<VolumeManager>,
     ) -> Result<Self> {
+        Self::new_named(share_fs, m, cid, readonly, agent, volume_manager, None).await
+    }
+
+    pub(crate) async fn new_named(
+        share_fs: &Option<Arc<dyn ShareFs>>,
+        m: &oci::Mount,
+        cid: &str,
+        readonly: bool,
+        agent: Arc<dyn Agent>,
+        volume_manager: Arc<VolumeManager>,
+        target: Option<String>,
+    ) -> Result<Self> {
         // The file_name is in the format of "sandbox-{uuid}-{file_name}"
         let source_path = get_mount_path(m.source());
         let file_name = Path::new(&source_path)
@@ -434,7 +447,8 @@ impl ShareFsVolume {
             .unwrap()
             .to_str()
             .unwrap();
-        let file_name = generate_mount_path("sandbox", file_name);
+        let snapshot_target = target.is_some();
+        let file_name = target.unwrap_or_else(|| generate_mount_path("sandbox", file_name));
 
         let mut volume = Self {
             share_fs: share_fs.as_ref().map(Arc::clone),
@@ -522,6 +536,10 @@ impl ShareFsVolume {
                 let mounted_info_set = share_fs.mounted_info_set();
                 let mut mounted_info_set = mounted_info_set.lock().await;
                 if let Some(mut mounted_info) = mounted_info_set.get(&source_path).cloned() {
+                    anyhow::ensure!(
+                        !snapshot_target || mounted_info.file_name()? == file_name,
+                        "snapshot resource reuses an incompatible shared mount"
+                    );
                     // Mounted at least once
                     let guest_path = mounted_info
                         .guest_path
@@ -574,11 +592,12 @@ impl ShareFsVolume {
                         })
                         .await
                         .context("mount shared volume")?;
-                    let mounted_info = MountedInfo::new(
+                    let mut mounted_info = MountedInfo::new(
                         PathBuf::from_str(&mount_result.guest_path)
                             .context("convert guest path")?,
                         readonly,
                     );
+                    mounted_info.target = Some(file_name.clone());
                     mounted_info_set.insert(source_path.clone(), mounted_info);
                     // set storages for the volume
                     volume.storages = mount_result.storages;
@@ -694,6 +713,28 @@ impl ShareFsVolume {
 
 #[async_trait]
 impl Volume for ShareFsVolume {
+    fn snapshot_mount(&self) -> Result<Option<crate::snapshot::SnapshotMount>> {
+        let mount = self
+            .mount
+            .as_ref()
+            .context("snapshot requires an attached shared volume")?;
+        anyhow::ensure!(
+            self.share_fs.is_some(),
+            "copied guest volumes do not support host snapshot binding"
+        );
+        let source = self
+            .source_path
+            .as_ref()
+            .context("shared volume source is missing")?;
+        let readonly = mount
+            .options()
+            .as_ref()
+            .is_some_and(|options| options.iter().any(|option| option == "ro"));
+        Ok(Some(crate::snapshot::SnapshotMount {
+            destination: mount.destination().clone(),
+            source: crate::snapshot::SnapshotSource::open(Path::new(source), readonly)?,
+        }))
+    }
     fn get_volume_mount(&self) -> anyhow::Result<Vec<oci::Mount>> {
         Ok(self.mount.iter().cloned().collect())
     }
@@ -1188,6 +1229,63 @@ mod test {
             .await
             .get("/host/volume")
             .map(|info| (info.ro_ref_count, info.rw_ref_count))
+    }
+
+    #[actix_rt::test]
+    async fn snapshot_repeated_volume_destinations_share_export_and_release_references() {
+        let share_fs = Arc::new(FakeShareFs::default());
+        let sharing: Option<Arc<dyn ShareFs>> = Some(share_fs.clone());
+        let manager = Arc::new(VolumeManager::new());
+        let agent = Arc::new(agent::kata::KataAgent::new(Default::default()));
+        let device_manager = crate::test_utils::device_manager().await;
+        let mut volumes = Vec::new();
+        for destination in ["/data", "/state-copy"] {
+            let mut mount = oci::Mount::default();
+            mount.set_source(Some("/host/volume".into()));
+            mount.set_destination(destination.into());
+            mount.set_typ(Some("bind".into()));
+            mount.set_options(Some(vec!["rw".into()]));
+            volumes.push(
+                ShareFsVolume::new_named(
+                    &sharing,
+                    &mount,
+                    "main",
+                    false,
+                    agent.clone(),
+                    manager.clone(),
+                    Some("snapshot-private/shared".into()),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        assert_eq!(share_fs.mount.count("share"), 1);
+        assert_eq!(ref_counts(&share_fs).await, Some((0, 2)));
+        let first = volumes[0].get_volume_mount().unwrap();
+        let second = volumes[1].get_volume_mount().unwrap();
+        assert_eq!(first[0].source(), second[0].source());
+        assert_eq!(first[0].destination(), Path::new("/data"));
+        assert_eq!(second[0].destination(), Path::new("/state-copy"));
+        let mut alias = first[0].clone();
+        alias.set_source(Some("/host/volume".into()));
+        assert!(ShareFsVolume::new_named(
+            &sharing,
+            &alias,
+            "main",
+            false,
+            agent,
+            manager,
+            Some("snapshot-private/different-id".into())
+        )
+        .await
+        .is_err());
+        assert_eq!(ref_counts(&share_fs).await, Some((0, 2)));
+        volumes[0].cleanup(&device_manager).await.unwrap();
+        assert_eq!(ref_counts(&share_fs).await, Some((0, 1)));
+        assert_eq!(share_fs.mount.count("umount"), 0);
+        volumes[1].cleanup(&device_manager).await.unwrap();
+        assert_eq!(ref_counts(&share_fs).await, None);
+        assert_eq!(share_fs.mount.count("umount"), 1);
     }
 
     #[actix_rt::test]

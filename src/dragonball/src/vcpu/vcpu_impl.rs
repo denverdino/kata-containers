@@ -284,6 +284,9 @@ pub struct VcpuHandle {
 }
 
 impl VcpuHandle {
+    pub(crate) fn is_finished(&self) -> bool {
+        self.vcpu_thread.is_finished()
+    }
     /// Capture must return a disconnected error rather than panic during teardown.
     #[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]
     pub(crate) fn send_capture_event(&self, event: VcpuEvent) -> Result<()> {
@@ -296,10 +299,9 @@ impl VcpuHandle {
     }
     /// Send event to vCPU thread
     pub fn send_event(&self, event: VcpuEvent) -> Result<()> {
-        // Use expect() to crash if the other thread closed this channel.
         self.event_sender
             .send(event)
-            .expect("event sender channel closed on vcpu end.");
+            .map_err(|_| VcpuError::Kvm(kvm_ioctls::Error::new(libc::EPIPE)))?;
         // Kick the vCPU so it picks up the message.
         self.vcpu_thread
             .kill(sigrtmin() + VCPU_RTSIG_OFFSET)

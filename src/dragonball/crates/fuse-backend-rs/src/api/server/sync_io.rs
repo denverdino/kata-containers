@@ -167,6 +167,8 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::Statfs as u32 => self.statfs(ctx),
             x if x == Opcode::Release as u32 => self.release(ctx),
             x if x == Opcode::Fsync as u32 => self.fsync(ctx),
+            #[cfg(target_os = "linux")]
+            x if x == Opcode::Syncfs as u32 => self.syncfs(ctx),
             x if x == Opcode::Setxattr as u32 => self.setxattr(ctx),
             x if x == Opcode::Getxattr as u32 => self.getxattr(ctx),
             x if x == Opcode::Listxattr as u32 => self.listxattr(ctx),
@@ -602,6 +604,18 @@ impl<F: FileSystem + Sync> Server<F> {
             .fsync(ctx.context(), ctx.nodeid(), datasync, fh.into())
         {
             Ok(()) => ctx.reply_ok(None::<u8>, None),
+            Err(e) => ctx.reply_error(e),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn syncfs<S: BitmapSlice>(&self, mut ctx: SrvContext<'_, F, S>) -> Result<usize> {
+        let _: SyncfsIn = ctx.r.read_obj().map_err(Error::DecodeMessage)?;
+        match self.fs.syncfs(ctx.context()) {
+            Ok(()) => ctx.reply_ok(None::<u8>, None),
+            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
+                ctx.reply_error(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            }
             Err(e) => ctx.reply_error(e),
         }
     }
@@ -1456,6 +1470,72 @@ mod tests {
                 SrvContext::<PassthroughFs>::new(in_header, reader, writer.into()),
                 file,
             )
+        }
+
+        #[test]
+        fn checkpoint_syncfs_wire_dispatches_and_preserves_errors() {
+            use crate::api::filesystem::{Context, FileSystem};
+            use std::convert::TryInto;
+            use std::os::unix::fs::FileExt;
+            use std::sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc,
+            };
+            use vm_memory::ByteValued;
+            struct SyncFs {
+                calls: Arc<AtomicUsize>,
+                error: i32,
+            }
+            impl FileSystem for SyncFs {
+                type Inode = u64;
+                type Handle = u64;
+                fn syncfs(&self, _: &Context) -> std::io::Result<()> {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    if self.error == 0 {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::from_raw_os_error(self.error))
+                    }
+                }
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            for (error, expected) in [
+                (0, 0),
+                (libc::EIO, -libc::EIO),
+                (libc::ENOSYS, -libc::EOPNOTSUPP),
+            ] {
+                let server = Server::new(Arc::new(SyncFs {
+                    calls: calls.clone(),
+                    error,
+                }));
+                let header = InHeader {
+                    len: 48,
+                    opcode: 50,
+                    unique: 17,
+                    nodeid: 1,
+                    ..Default::default()
+                };
+                let mut request = header.as_slice().to_vec();
+                request.extend_from_slice(&[0; 8]);
+                let reader = Reader::<()>::from_fuse_buffer(FuseBuf::new(&mut request)).unwrap();
+                let file = TempFile::new().unwrap().into_file();
+                let mut output = [0; 64];
+                let writer = FuseDevWriter::<()>::new(file.as_raw_fd(), &mut output).unwrap();
+                assert_eq!(
+                    server
+                        .handle_message(reader, writer.into(), None, None)
+                        .unwrap(),
+                    16
+                );
+                let mut reply = [0; 16];
+                file.read_exact_at(&mut reply, 0).unwrap();
+                assert_eq!(
+                    i32::from_ne_bytes(reply[4..8].try_into().unwrap()),
+                    expected
+                );
+                assert_eq!(u64::from_ne_bytes(reply[8..16].try_into().unwrap()), 17);
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
         }
 
         #[test]

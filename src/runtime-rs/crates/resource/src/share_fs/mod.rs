@@ -54,6 +54,7 @@ pub(crate) const DEFAULT_KATA_GUEST_SHARE_DIR: &str = "/run/kata-containers/shar
 const DEFAULT_KATA_GUEST_ROOT_DIR: &str = "/run/kata-containers/shared/";
 
 pub const PASSTHROUGH_FS_DIR: &str = "passthrough";
+pub mod snapshot_policy;
 const RAFS_DIR: &str = "rafs";
 
 pub fn kata_host_shared_dir() -> String {
@@ -71,6 +72,16 @@ pub fn kata_guest_nydus_root_dir() -> String {
 
 #[async_trait]
 pub trait ShareFs: Send + Sync {
+    async fn preflight_scoped_snapshot(&self, _deadline: tokio::time::Instant) -> Result<bool> {
+        Ok(false)
+    }
+    fn publish_snapshot_policy(
+        &self,
+        _policy: &snapshot_policy::SnapshotFsPolicy,
+        _deadline: std::time::Instant,
+    ) -> Result<()> {
+        anyhow::bail!("share backend has no scoped snapshot identity capability")
+    }
     fn get_share_fs_mount(&self) -> Arc<dyn ShareFsMount>;
     async fn setup_device_before_start_vm(
         &self,
@@ -136,6 +147,7 @@ pub struct ShareFsMountResult {
 /// Save mounted info for sandbox-level shared files.
 #[derive(Clone, Debug)]
 pub struct MountedInfo {
+    pub(crate) target: Option<String>,
     // Guest path
     pub guest_path: PathBuf,
     // Ref count of containers that uses this volume with read only permission
@@ -148,6 +160,7 @@ impl MountedInfo {
     pub fn new(guest_path: PathBuf, readonly: bool) -> Self {
         Self {
             guest_path,
+            target: None,
             ro_ref_count: readonly.into(),
             rw_ref_count: (!readonly).into(),
         }
@@ -165,6 +178,9 @@ impl MountedInfo {
 
     // File/dir name in the form of "sandbox-<uuid>-<file/dir name>"
     pub fn file_name(&self) -> Result<String> {
+        if let Some(target) = &self.target {
+            return Ok(target.clone());
+        }
         match self.guest_path.file_name() {
             Some(file_name) => match file_name.to_str() {
                 Some(file_name) => Ok(file_name.to_owned()),

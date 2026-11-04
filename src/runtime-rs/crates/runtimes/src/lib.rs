@@ -17,4 +17,5 @@ pub use manager::RuntimeHandlerManager;
 pub use shim_interface;
 mod shim_metrics;
 mod shim_mgmt;
+mod snapshot;
 pub mod tracer;

@@ -366,6 +366,7 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
             let (handle, id, mode) = match reopened {
                 Ok(Some(file)) => {
                     let stat = statx::statx(&file, None)?;
+                    self.remember_syncfs_mount(&file, &stat)?;
                     // A live tree may change between finding a path and opening it.
                     let matches = match &entry.identity {
                         Some(identity) => identity.matches(&file, &stat)?,

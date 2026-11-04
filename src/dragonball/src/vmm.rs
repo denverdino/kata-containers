@@ -165,17 +165,19 @@ impl Vmm {
 
     /// Waits for all vCPUs to exit and terminates the Dragonball process.
     #[instrument(name = "stop vmm")]
-    fn stop(&mut self, exit_code: i32) -> i32 {
+    fn stop(&mut self, mut exit_code: i32) -> i32 {
         info!("Vmm is stopping.");
         if let Some(vm) = self.get_vm_mut() {
             if vm.is_vm_initialized() {
                 if let Err(e) = vm.remove_devices() {
                     warn!("failed to remove devices: {e:?}");
+                    exit_code = EXIT_CODE_GENERIC_ERROR as i32;
                 }
 
                 #[cfg(all(feature = "hotplug", feature = "dbs-upcall"))]
                 if let Err(e) = vm.remove_upcall() {
                     warn!("failed to remove upcall: {e:?}");
+                    exit_code = EXIT_CODE_GENERIC_ERROR as i32;
                 }
 
                 if let Err(e) = vm.reset_console() {
@@ -189,11 +191,15 @@ impl Vmm {
                     Ok(mut mgr) => {
                         if let Err(e) = mgr.exit_all_vcpus() {
                             warn!("Failed to exit vcpu thread. {e:?}");
+                            exit_code = EXIT_CODE_GENERIC_ERROR as i32;
                         }
                         #[cfg(all(feature = "hotplug", feature = "dbs-upcall"))]
                         mgr.set_upcall_channel(None);
                     }
-                    Err(e) => warn!("Failed to get vcpu manager {e:?}"),
+                    Err(e) => {
+                        warn!("Failed to get vcpu manager {e:?}");
+                        exit_code = EXIT_CODE_GENERIC_ERROR as i32;
+                    }
                 }
 
                 // save exit state to VM, instead of exit process.

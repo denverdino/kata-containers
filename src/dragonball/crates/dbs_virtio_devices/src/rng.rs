@@ -10,7 +10,8 @@ use std::any::Any;
 use std::fs::File;
 use std::marker::PhantomData;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex, TryLockError};
+use std::time::Instant;
 
 use dbs_device::resources::ResourceConstraint;
 use dbs_utils::epoll_manager::{
@@ -21,6 +22,7 @@ use virtio_bindings::bindings::virtio_config::{VIRTIO_F_ACCESS_PLATFORM, VIRTIO_
 use virtio_queue::{QueueOwnedT, QueueSync, QueueT};
 use vm_memory::{Bytes, GuestAddressSpace, GuestMemoryRegion, GuestRegionMmap};
 
+use crate::capture::{CaptureError, CaptureGate, CaptureGeneration, CaptureResult, WorkerAck};
 use crate::device::{VirtioDevice, VirtioDeviceConfig, VirtioDeviceInfo};
 use crate::{ActivateError, ActivateResult, ConfigResult, DbsGuestAddressSpace, Result, TYPE_RNG};
 
@@ -30,6 +32,68 @@ const QUEUE_SIZE: u16 = 256;
 const NUM_QUEUES: usize = 1;
 const QUEUE_SIZES: &[u16] = &[QUEUE_SIZE];
 
+struct RngSubscriber<T>(Arc<Mutex<T>>);
+
+impl<T: MutEventSubscriber> MutEventSubscriber for RngSubscriber<T> {
+    fn init(&mut self, ops: &mut EventOps) {
+        self.0.lock().expect("rng handler lock poisoned").init(ops);
+    }
+    fn process(&mut self, events: Events, ops: &mut EventOps) {
+        self.0
+            .lock()
+            .expect("rng handler lock poisoned")
+            .process(events, ops);
+    }
+}
+
+trait RngCaptureController: Send {
+    fn hold(
+        &mut self,
+        generation: CaptureGeneration,
+        deadline: Instant,
+    ) -> CaptureResult<WorkerAck>;
+    fn resume(&mut self, generation: CaptureGeneration, deadline: Instant) -> CaptureResult<()>;
+}
+
+/// Shares the callback lock so a hold cannot acknowledge in-flight entropy DMA.
+#[derive(Clone)]
+pub struct RngCaptureControl(Arc<Mutex<dyn RngCaptureController>>);
+
+impl RngCaptureControl {
+    fn with_handler<T>(
+        &self,
+        deadline: Instant,
+        action: impl FnOnce(&mut dyn RngCaptureController) -> CaptureResult<T>,
+    ) -> CaptureResult<T> {
+        loop {
+            if Instant::now() >= deadline {
+                return Err(CaptureError::Timeout);
+            }
+            match self.0.try_lock() {
+                Ok(mut handler) => return action(&mut *handler),
+                Err(TryLockError::Poisoned(_)) => return Err(CaptureError::Disconnected),
+                Err(TryLockError::WouldBlock) => std::thread::yield_now(),
+            }
+        }
+    }
+
+    pub fn request_hold(
+        &self,
+        generation: CaptureGeneration,
+        deadline: Instant,
+    ) -> CaptureResult<WorkerAck> {
+        self.with_handler(deadline, |handler| handler.hold(generation, deadline))
+    }
+
+    pub fn resume_capture(
+        &self,
+        generation: CaptureGeneration,
+        deadline: Instant,
+    ) -> CaptureResult<()> {
+        self.with_handler(deadline, |handler| handler.resume(generation, deadline))
+    }
+}
+
 pub(crate) struct RngEpollHandler<
     AS: GuestAddressSpace,
     Q: QueueT + Send = QueueSync,
@@ -38,10 +102,47 @@ pub(crate) struct RngEpollHandler<
     pub(crate) config: VirtioDeviceConfig<AS, Q, R>,
     pub(crate) random_file: File,
     id: String,
+    capture: CaptureGate,
+}
+
+impl<AS: DbsGuestAddressSpace, Q: QueueT + Send, R: GuestMemoryRegion + Send + Sync>
+    RngCaptureController for RngEpollHandler<AS, Q, R>
+{
+    fn hold(
+        &mut self,
+        generation: CaptureGeneration,
+        deadline: Instant,
+    ) -> CaptureResult<WorkerAck> {
+        let (reply, receiver) = mpsc::channel();
+        self.capture.begin(generation, deadline, reply);
+        if self.capture.needs_ack() {
+            self.capture.finish_report(Ok(self.capture.held_ack(false)));
+        }
+        receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| CaptureError::Timeout)?
+    }
+
+    fn resume(&mut self, generation: CaptureGeneration, deadline: Instant) -> CaptureResult<()> {
+        if Instant::now() >= deadline {
+            return Err(CaptureError::Timeout);
+        }
+        if self.capture.release(generation)? {
+            for queue in &self.config.queues {
+                queue
+                    .generate_event()
+                    .map_err(|error| CaptureError::ControlIo(error.to_string()))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<AS: DbsGuestAddressSpace, Q: QueueT + Send, R: GuestMemoryRegion> RngEpollHandler<AS, Q, R> {
     fn process_queue(&mut self, queue_index: usize) -> bool {
+        if self.capture.is_held() {
+            return false;
+        }
         let guard = self.config.lock_guest_memory();
         let mem = guard.deref().memory();
         let queue = &mut self.config.queues[queue_index];
@@ -192,6 +293,8 @@ pub struct Rng<AS: GuestAddressSpace> {
     pub(crate) subscriber_id: Option<SubscriberId>,
     pub(crate) id: String,
     pub(crate) phantom: PhantomData<AS>,
+    capture_on_activate: Option<CaptureGeneration>,
+    capture_controller: Option<RngCaptureControl>,
 }
 
 impl<AS: GuestAddressSpace> Rng<AS> {
@@ -220,7 +323,46 @@ impl<AS: GuestAddressSpace> Rng<AS> {
             subscriber_id: None,
             id: path,
             phantom: PhantomData,
+            capture_on_activate: None,
+            capture_controller: None,
         })
+    }
+
+    pub fn arm_capture(&mut self, generation: CaptureGeneration) -> CaptureResult<()> {
+        if generation.0 == 0 || self.subscriber_id.is_some() || self.capture_on_activate.is_some() {
+            return Err(CaptureError::StaleGeneration);
+        }
+        self.capture_on_activate = Some(generation);
+        Ok(())
+    }
+
+    pub fn capture_control(&self) -> CaptureResult<RngCaptureControl> {
+        self.capture_controller
+            .clone()
+            .ok_or(CaptureError::Disconnected)
+    }
+}
+
+impl<'a, AS: GuestAddressSpace> crate::persist::VirtioDevicePersist<'a> for Rng<AS> {
+    type State = crate::persist::VirtioDeviceInfoState;
+    type SaveArgs = ();
+    type RestoreArgs = ();
+    type Error = crate::Error;
+
+    fn save_state(&mut self, _: ()) -> Result<Self::State> {
+        Ok(self.device_info.save_state())
+    }
+
+    fn restore_state(&mut self, state: &Self::State, _: ()) -> Result<()> {
+        if self.subscriber_id.is_some()
+            || !state.config_space.is_empty()
+            || state.acked_features & !state.avail_features != 0
+        {
+            return Err(crate::Error::InvalidInput);
+        }
+        // Host source descriptors and entropy buffers are deliberately absent.
+        // Rng::new opens the target's fresh entropy source before this replay.
+        self.device_info.restore_state(state)
     }
 }
 
@@ -278,13 +420,23 @@ where
                     error!("{}: failed to clone rng source, {}", self.id, e);
                     ActivateError::InternalError
                 })?;
-                let handler = Box::new(RngEpollHandler {
+                let mut capture =
+                    CaptureGate::armed(format!("rng:{}", self.id), self.capture_on_activate);
+                if capture.is_held() {
+                    capture.finish_report(Ok(capture.held_ack(false)));
+                }
+                let handler = Arc::new(Mutex::new(RngEpollHandler {
                     config,
                     random_file,
                     id: self.id.clone(),
-                });
+                    capture,
+                }));
 
-                self.subscriber_id = Some(self.device_info.register_event_handler(handler));
+                self.capture_controller = Some(RngCaptureControl(handler.clone()));
+                self.subscriber_id = Some(
+                    self.device_info
+                        .register_event_handler(Box::new(RngSubscriber(handler))),
+                );
 
                 Ok(())
             }
@@ -364,6 +516,7 @@ pub(crate) mod tests {
             config,
             random_file,
             id: RNG_DRIVER_NAME.to_string(),
+            capture: CaptureGate::new(RNG_DRIVER_NAME.to_string()),
         }
     }
 
@@ -544,6 +697,15 @@ pub(crate) mod tests {
             Arc::new(NoopNotifier::new()),
             0,
         )];
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let generation = CaptureGeneration(1);
+        let ack = handler.hold(generation, deadline).unwrap();
+        assert_eq!(ack.memory_writers, 0);
+        assert_eq!(ack.pending_io, 0);
+        assert!(!handler.process_queue(0));
+        assert_eq!(vq.used.idx().load(), 0);
+        assert!(handler.resume(CaptureGeneration(2), deadline).is_err());
+        handler.resume(generation, deadline).unwrap();
         assert!(handler.process_queue(0));
 
         // The device consumed the descriptor and reported the number of entropy
@@ -551,6 +713,49 @@ pub(crate) mod tests {
         let used_elem = vq.used.ring(0).load();
         assert_eq!(used_elem.id, 0);
         assert_eq!(used_elem.len, 0x180);
+    }
+
+    #[test]
+    fn m2_rng_restore_rebinds_entropy_without_copying_source_state() {
+        use crate::persist::VirtioDevicePersist;
+        use std::io::Read;
+        let original = TempFile::new().unwrap();
+        let fresh = TempFile::new().unwrap();
+        std::fs::write(original.as_path(), [0x31; 16]).unwrap();
+        std::fs::write(fresh.as_path(), [0x72; 16]).unwrap();
+        let mut source =
+            Rng::<Arc<GuestMemoryMmap>>::new(dummy_path(&original), EpollManager::default(), false)
+                .unwrap();
+        source.device_info.acked_features = 1 << VIRTIO_F_VERSION_1;
+        let mut prefix = [0; 3];
+        source
+            .random_file
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut prefix)
+            .unwrap();
+        let mut state = source.save_state(()).unwrap();
+        let mut target =
+            Rng::<Arc<GuestMemoryMmap>>::new(dummy_path(&fresh), EpollManager::default(), false)
+                .unwrap();
+        target.restore_state(&state, ()).unwrap();
+        let mut bytes = [0; 16];
+        target
+            .random_file
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, [0x72; 16]);
+        assert_eq!(
+            target.device_info.acked_features,
+            source.device_info.acked_features
+        );
+        state.config_space.push(1);
+        assert!(target.restore_state(&state, ()).is_err());
+        state.config_space.clear();
+        state.acked_features |= 1 << 3;
+        assert!(target.restore_state(&state, ()).is_err());
     }
 
     #[test]

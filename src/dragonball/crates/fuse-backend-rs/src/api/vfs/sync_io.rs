@@ -400,6 +400,15 @@ impl FileSystem for Vfs {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn syncfs(&self, ctx: &Context) -> Result<()> {
+        let superblocks = self.superblocks.load();
+        for fs in superblocks.iter().flatten() {
+            fs.syncfs(ctx)?;
+        }
+        Ok(())
+    }
+
     fn fsync(&self, ctx: &Context, inode: VfsInode, datasync: bool, handle: u64) -> Result<()> {
         match self.get_real_rootfs(inode)? {
             (Left(fs), idata) => fs.fsync(ctx, idata.ino(), datasync, handle),

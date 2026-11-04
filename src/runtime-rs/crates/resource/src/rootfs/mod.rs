@@ -32,8 +32,20 @@ const ROOTFS: &str = "rootfs";
 pub const HYBRID_ROOTFS_LOWER_DIR: &str = "rootfs_lower";
 const TYPE_OVERLAY_FS: &str = "overlay";
 
+/// An already opened archive from the bound snapshot payload. Restore its
+/// upper before constructing the overlay or exposing a guest share.
+pub struct RootfsRestore {
+    pub archive: std::fs::File,
+    pub deadline: std::time::Instant,
+}
+
 #[async_trait]
 pub trait Rootfs: Send + Sync {
+    async fn snapshot_source(&self) -> Result<crate::snapshot::SnapshotSource> {
+        Err(anyhow!(
+            "rootfs type does not support snapshot resource binding"
+        ))
+    }
     async fn get_guest_rootfs_path(&self) -> Result<String>;
     async fn get_rootfs_mount(&self) -> Result<Vec<oci::Mount>>;
     async fn get_storage(&self) -> Option<Vec<Storage>>;
@@ -44,6 +56,7 @@ pub trait Rootfs: Send + Sync {
 #[derive(Default)]
 struct RootFsResourceInner {
     rootfs: Vec<Arc<dyn Rootfs>>,
+    snapshot_cleanup: Vec<Arc<dyn Rootfs>>,
 }
 
 pub struct RootFsResource {
@@ -76,7 +89,48 @@ impl RootFsResource {
         bundle_path: &str,
         rootfs_mounts: &[Mount],
         annotations: &HashMap<String, String>,
+        restore: Option<RootfsRestore>,
     ) -> Result<Arc<dyn Rootfs>> {
+        if annotations.contains_key(crate::snapshot::RESOURCES_ANNOTATION) {
+            anyhow::ensure!(
+                rootfs_mounts.is_empty(),
+                "snapshot rootfs profile manages its own overlay layers"
+            );
+            let share_fs = share_fs
+                .as_ref()
+                .context("snapshot rootfs requires filesystem sharing")?;
+            let created = share_fs_rootfs::ShareFsRootfs::new_snapshot(
+                share_fs,
+                cid,
+                bundle_path,
+                root,
+                restore,
+            )
+            .await;
+            let rootfs: Arc<dyn Rootfs> = match created {
+                Ok(rootfs) => Arc::new(rootfs),
+                Err(error) => {
+                    if let Some(owner) =
+                        error.downcast_ref::<share_fs_rootfs::FailedSnapshotRootfs>()
+                    {
+                        self.inner
+                            .write()
+                            .await
+                            .snapshot_cleanup
+                            .push(owner.rootfs.clone());
+                    }
+                    return Err(error);
+                }
+            };
+            let mut inner = self.inner.write().await;
+            inner.snapshot_cleanup.push(rootfs.clone());
+            inner.rootfs.push(rootfs.clone());
+            return Ok(rootfs);
+        }
+        anyhow::ensure!(
+            restore.is_none(),
+            "rootfs archive requires the private snapshot profile"
+        );
         match rootfs_mounts {
             // if rootfs_mounts is empty
             [] => {
@@ -179,6 +233,27 @@ impl RootFsResource {
                 rootfs_mounts.len()
             )),
         }
+    }
+
+    /// Retry after all guest share mounts have been released. Successful task
+    /// cleanup is idempotent; failed constructors retain their own cleanup owner.
+    pub async fn cleanup_snapshot_roots(&self, devices: &RwLock<DeviceManager>) -> Result<()> {
+        let mut inner = self.inner.write().await;
+        let mut pending = Vec::new();
+        let mut failures = Vec::new();
+        for rootfs in std::mem::take(&mut inner.snapshot_cleanup) {
+            if let Err(error) = rootfs.cleanup(devices).await {
+                failures.push(format!("{error:#}"));
+                pending.push(rootfs);
+            }
+        }
+        inner.snapshot_cleanup = pending;
+        anyhow::ensure!(
+            failures.is_empty(),
+            "snapshot rootfs cleanup failed: {}",
+            failures.join("; ")
+        );
+        Ok(())
     }
 
     pub async fn dump(&self) {

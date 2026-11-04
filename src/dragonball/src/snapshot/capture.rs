@@ -44,6 +44,18 @@ pub struct CpuRequirements {
     pub msr_indices: Vec<u32>,
 }
 
+/// Memory encoding contract for native export and held restore.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemorySnapshotMode {
+    /// A complete independently readable packed RAM image.
+    #[default]
+    Complete,
+    /// Compact changes relative to the activation's immutable restored base.
+    Delta,
+    /// A caller-validated delta chain already materialized into complete RAM.
+    Materialized,
+}
+
 /// Open files remain owned across asynchronous VMM requests. No pathname is reopened.
 #[derive(Clone, Debug)]
 pub struct SnapshotFiles {
@@ -51,11 +63,17 @@ pub struct SnapshotFiles {
     pub state: Arc<File>,
     /// Packed RAM file. The caller must not mutate it during an operation.
     pub memory: Arc<File>,
+    /// Explicit memory export/restore contract, independent of file names.
+    pub memory_mode: MemorySnapshotMode,
     /// Checked replacements for explicitly reserved slots; never serialized into VM state.
     pub block_bindings: Vec<crate::device_manager::blk_dev_mgr::RestoreBlockBinding>,
     /// Authenticated, read-only PMEM replacements; never serialized into VM state.
     #[cfg(feature = "virtio-pmem")]
     pub pmem_bindings: Vec<crate::device_manager::pmem_dev_mgr::RestorePmemBinding>,
+    /// Keep admitted read-only asset objects alive through supervised native work.
+    /// These ownership handles are not part of the serialized VM state.
+    #[cfg(feature = "virtio-pmem")]
+    pub asset_files: Vec<Arc<File>>,
 }
 
 impl SnapshotFiles {
@@ -64,9 +82,12 @@ impl SnapshotFiles {
         Self {
             state: Arc::new(state),
             memory: Arc::new(memory),
+            memory_mode: MemorySnapshotMode::Complete,
             block_bindings: Vec::new(),
             #[cfg(feature = "virtio-pmem")]
             pmem_bindings: Vec::new(),
+            #[cfg(feature = "virtio-pmem")]
+            asset_files: Vec::new(),
         }
     }
 }
@@ -79,6 +100,7 @@ impl PartialEq for SnapshotFiles {
         }
         Arc::ptr_eq(&self.state, &other.state)
             && Arc::ptr_eq(&self.memory, &other.memory)
+            && self.memory_mode == other.memory_mode
             && self.block_bindings == other.block_bindings
     }
 }

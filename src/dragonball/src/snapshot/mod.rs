@@ -43,6 +43,9 @@ use crate::vcpu::VcpuState;
 #[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]
 pub mod capture;
 
+#[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]
+pub mod memory;
+
 pub use dbs_snapshot::{check_epoch, PersistError};
 
 /// Aggregated snapshot state of the device manager.
@@ -75,6 +78,10 @@ pub struct DeviceManagerState {
     #[cfg(feature = "virtio-balloon")]
     #[serde(default)]
     pub balloon: Option<crate::device_manager::balloon_dev_mgr::BalloonDeviceMgrState>,
+    /// Entropy device queues and negotiated features; host entropy is rebound.
+    #[cfg(feature = "virtio-rng")]
+    #[serde(default)]
+    pub rng: Option<crate::device_manager::rng_dev_mgr::RngDeviceMgrState>,
     // TODO: virtio-mem, vhost-net and vhost-user-net are not yet
     // snapshotted. kata-dragonball does not instantiate them, so template
     // save/restore currently covers block, virtio-net, vsock, virtio-fs and balloon
@@ -86,7 +93,7 @@ pub struct DeviceManagerState {
 /// Bump this only for a deliberately incompatible change to the persisted
 /// state format that append-only evolution cannot absorb. On restore, an
 /// epoch mismatch causes the snapshot to be refused with a clear error.
-pub const FORMAT_EPOCH: u16 = 1;
+pub const FORMAT_EPOCH: u16 = 2;
 
 /// Errors from the top-level microVM save/restore orchestration.
 #[derive(Debug, thiserror::Error)]
@@ -139,6 +146,11 @@ pub enum SnapshotError {
     #[cfg(feature = "virtio-balloon")]
     #[error("virtio-balloon device error: {0}")]
     Balloon(#[from] crate::device_manager::balloon_dev_mgr::BalloonDeviceError),
+
+    /// RNG device manager failure while saving/restoring queues.
+    #[cfg(feature = "virtio-rng")]
+    #[error("virtio-rng device error: {0}")]
+    Rng(#[from] crate::device_manager::rng_dev_mgr::RngDeviceError),
 
     /// virtio-mem device manager failure while saving/restoring device state.
     #[cfg(feature = "virtio-mem")]
@@ -219,6 +231,10 @@ pub struct MicrovmState {
     /// Guest RAM contents state, present once memory has been saved.
     #[serde(default)]
     pub memory_state: Option<GuestMemoryState>,
+    /// Compact memory changes; absent for a complete RAM image.
+    #[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]
+    #[serde(default)]
+    pub memory_delta: Option<memory::MemoryDelta>,
     /// Device manager state.
     #[serde(default)]
     pub device_states: DeviceManagerState,
@@ -254,6 +270,16 @@ impl MicrovmState {
             .and_then(|e| e.as_u64())
             .unwrap_or(0);
         check_epoch(found, FORMAT_EPOCH)?;
+        if value
+            .get("memory_delta")
+            .is_some_and(|delta| !delta.is_null())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "incremental RAM requires explicit materialization before held restore",
+            )
+            .into());
+        }
         Ok(serde_json::from_value(value)?)
     }
 

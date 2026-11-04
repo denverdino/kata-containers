@@ -5,10 +5,10 @@
 //
 
 use super::{
-    ContainerConfig, ContainerID, ContainerProcess, ExecProcessRequest, KillRequest,
-    ResizePTYRequest, SandboxConfig, SandboxID, SandboxNetworkEnv, SandboxRequest,
-    SandboxStatusRequest, ShutdownRequest, StopSandboxRequest, TaskRequest, UpdateRequest,
-    DEFAULT_SHM_SIZE,
+    CheckpointSandboxRequest, ContainerConfig, ContainerID, ContainerProcess, ExecProcessRequest,
+    KillRequest, ResizePTYRequest, RestoreSandboxRequest, SandboxCheckpointTask, SandboxConfig,
+    SandboxID, SandboxNetworkEnv, SandboxRequest, SandboxRestoreTask, SandboxStatusRequest,
+    ShutdownRequest, StopSandboxRequest, TaskRequest, UpdateRequest, DEFAULT_SHM_SIZE,
 };
 
 use kata_types::mount::Mount;
@@ -169,6 +169,92 @@ impl TryFrom<sandbox_api::ShutdownSandboxRequest> for SandboxRequest {
         Ok(SandboxRequest::ShutdownSandbox(SandboxID {
             sandbox_id: from.sandbox_id,
         }))
+    }
+}
+
+impl TryFrom<sandbox_api::CheckpointSandboxRequest> for SandboxRequest {
+    type Error = anyhow::Error;
+
+    fn try_from(from: sandbox_api::CheckpointSandboxRequest) -> Result<Self> {
+        Ok(SandboxRequest::CheckpointSandbox(
+            CheckpointSandboxRequest {
+                sandbox_id: from.sandbox_id,
+                output_path: from.output_path,
+                tasks: from
+                    .tasks
+                    .into_iter()
+                    .map(|task| SandboxCheckpointTask {
+                        checkpoint_key: task.checkpoint_key,
+                        task_id: task.task_id,
+                        rootfs_device_id: None,
+                    })
+                    .collect(),
+                options: from.options,
+                operation_deadline: None,
+            },
+        ))
+    }
+}
+
+impl TryFrom<sandbox_api::RestoreSandboxRequest> for SandboxRequest {
+    type Error = anyhow::Error;
+
+    fn try_from(from: sandbox_api::RestoreSandboxRequest) -> Result<Self> {
+        let type_url = from.sandbox_options.type_url.clone();
+        if type_url != SANDBOX_API_V1 {
+            return Err(anyhow!("unsupported type url: {type_url}"));
+        }
+        let config = cri_api_v1::PodSandboxConfig::parse_from_bytes(&from.sandbox_options.value)?;
+        let dns = config
+            .dns_config
+            .into_option()
+            .map(dns_config_to_resolv_conf)
+            .unwrap_or_default();
+        let sandbox_id = from.sandbox_id;
+        let sandbox_config = SandboxConfig {
+            sandbox_id: sandbox_id.clone(),
+            hostname: config.hostname,
+            dns,
+            network_env: SandboxNetworkEnv {
+                netns: (!from.netns_path.is_empty()).then_some(from.netns_path),
+                network_created: false,
+            },
+            annotations: config.annotations.clone(),
+            hooks: None,
+            state: runtime_spec::State {
+                version: Default::default(),
+                id: sandbox_id,
+                status: runtime_spec::ContainerState::Creating,
+                pid: 0,
+                bundle: from.bundle_path,
+                annotations: config.annotations,
+            },
+            shm_size: DEFAULT_SHM_SIZE,
+        };
+        let tasks = from
+            .tasks
+            .into_iter()
+            .map(|task| SandboxRestoreTask {
+                checkpoint_key: task.checkpoint_key,
+                task_id: task.task_id,
+                bundle: task.bundle,
+                terminal: task.terminal,
+                stdin: (!task.stdin.is_empty()).then_some(task.stdin),
+                stdout: (!task.stdout.is_empty()).then_some(task.stdout),
+                stderr: (!task.stderr.is_empty()).then_some(task.stderr),
+                options_type_url: task.options.type_url.clone(),
+                options: task.options.value.to_vec(),
+            })
+            .collect();
+        Ok(SandboxRequest::RestoreSandbox(Box::new(
+            RestoreSandboxRequest {
+                sandbox_config,
+                checkpoint_path: from.checkpoint_path,
+                options: from.options,
+                tasks,
+                operation_deadline: None,
+            },
+        )))
     }
 }
 
@@ -334,6 +420,105 @@ impl TryFrom<api::ConnectRequest> for TaskRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_checkpoint_preserves_wire_inventory_and_options() {
+        let options = std::collections::HashMap::from([("option".into(), "value".into())]);
+        let request = SandboxRequest::try_from(sandbox_api::CheckpointSandboxRequest {
+            sandbox_id: "sandbox".into(),
+            output_path: "/private/candidate".into(),
+            tasks: vec![sandbox_api::SandboxCheckpointTask {
+                checkpoint_key: "main".into(),
+                task_id: "task-main".into(),
+                ..Default::default()
+            }],
+            options: options.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let SandboxRequest::CheckpointSandbox(request) = request else {
+            panic!("expected checkpoint")
+        };
+        assert_eq!(request.sandbox_id, "sandbox");
+        assert_eq!(request.output_path, "/private/candidate");
+        assert_eq!(request.options, options);
+        assert_eq!(request.tasks[0].checkpoint_key, "main");
+        assert_eq!(request.tasks[0].task_id, "task-main");
+        assert!(request.tasks[0].rootfs_device_id.is_none());
+        assert!(request.operation_deadline.is_none());
+    }
+
+    #[test]
+    fn snapshot_restore_keeps_caller_namespace_and_io() {
+        let mut config = cri_api_v1::PodSandboxConfig::new();
+        config.hostname = "restored".into();
+        let mut dns = cri_api_v1::DNSConfig::new();
+        dns.servers = vec!["192.0.2.1".into()];
+        config.dns_config = Some(dns).into();
+        let request = SandboxRequest::try_from(sandbox_api::RestoreSandboxRequest {
+            sandbox_id: "sandbox".into(),
+            bundle_path: "/private/bundle".into(),
+            checkpoint_path: "/private/snapshot".into(),
+            netns_path: "/run/netns/caller".into(),
+            sandbox_options: Some(protobuf::well_known_types::any::Any {
+                type_url: SANDBOX_API_V1.into(),
+                value: config.write_to_bytes().unwrap(),
+                ..Default::default()
+            })
+            .into(),
+            tasks: vec![sandbox_api::SandboxRestoreTask {
+                checkpoint_key: "main".into(),
+                task_id: "task-main".into(),
+                bundle: "/private/task".into(),
+                stdout: "/private/stdout".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let SandboxRequest::RestoreSandbox(request) = request else {
+            panic!("expected restore")
+        };
+        assert_eq!(request.sandbox_config.hostname, "restored");
+        assert_eq!(request.sandbox_config.dns, ["nameserver 192.0.2.1"]);
+        assert_eq!(
+            request.sandbox_config.network_env.netns.as_deref(),
+            Some("/run/netns/caller")
+        );
+        assert!(!request.sandbox_config.network_env.network_created);
+        assert_eq!(request.tasks[0].stdout.as_deref(), Some("/private/stdout"));
+        assert!(request.tasks[0].stdin.is_none());
+        assert!(request.operation_deadline.is_none());
+        request.validate().unwrap();
+        let invalid_inputs: &[(&str, fn(&mut RestoreSandboxRequest))] = &[
+            ("relative netns", |r| {
+                r.sandbox_config.network_env.netns = Some("relative".into())
+            }),
+            ("netns traversal", |r| {
+                r.sandbox_config.network_env.netns = Some("/run/netns/../other".into())
+            }),
+            ("netns NUL", |r| {
+                r.sandbox_config.network_env.netns = Some("/run/netns/bad\0".into())
+            }),
+            ("bundle", |r| r.tasks[0].bundle = "relative".into()),
+            ("FIFO", |r| {
+                r.tasks[0].stdout = Some("/private/../other".into())
+            }),
+            ("TTY", |r| r.tasks[0].terminal = true),
+            ("options size", |r| {
+                r.tasks[0].options = vec![0; 64 * 1024 + 1]
+            }),
+            ("checkpoint", |r| {
+                r.checkpoint_path = "/private/../other".into()
+            }),
+            ("duplicate task", |r| r.tasks.push(r.tasks[0].clone())),
+        ];
+        for (name, mutate) in invalid_inputs {
+            let mut invalid = request.clone();
+            mutate(&mut invalid);
+            assert!(invalid.validate().is_err(), "{}", name);
+        }
+    }
 
     fn convert_create_sandbox_dns(dns_config: Option<cri_api_v1::DNSConfig>) -> Vec<String> {
         let mut config = cri_api_v1::PodSandboxConfig::new();

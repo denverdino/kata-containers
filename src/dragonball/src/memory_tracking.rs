@@ -17,7 +17,7 @@ pub struct FrozenMemoryRegion {
 }
 
 /// A page-aligned interval in the packed image.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde_derive::Deserialize, serde_derive::Serialize)]
 pub struct MemoryRange {
     /// Packed image offset.
     pub image_offset: u64,

@@ -14,6 +14,7 @@
 use std::{fs, path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
+use common::snapshot::operation::OperationGate;
 use common::Sandbox;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -30,11 +31,16 @@ pub struct MgmtServer {
 
     /// The sandbox instance
     pub sandbox: Arc<dyn Sandbox>,
+    operation_gate: Arc<OperationGate>,
 }
 
 impl MgmtServer {
     /// construct a new management server
-    pub fn new(sid: &str, sandbox: Arc<dyn Sandbox>) -> Result<Self> {
+    pub fn new(
+        sid: &str,
+        sandbox: Arc<dyn Sandbox>,
+        operation_gate: Arc<OperationGate>,
+    ) -> Result<Self> {
         // make sure the storage path exists, and the socket file will be created in that path
         let kata_path = sb_storage_path();
         fs::create_dir_all(kata_path)
@@ -42,7 +48,11 @@ impl MgmtServer {
 
         let s_addr = format!("unix://{kata_path}/{sid}/{SHIM_MGMT_SOCK_NAME}");
 
-        Ok(Self { s_addr, sandbox })
+        Ok(Self {
+            s_addr,
+            sandbox,
+            operation_gate,
+        })
     }
 
     // TODO(when metrics is supported): write metric addresses to fs
@@ -61,7 +71,9 @@ impl MgmtServer {
                 if let Err(err) = http1::Builder::new()
                     .serve_connection(
                         io,
-                        service_fn(|request| handler_mux(me.sandbox.clone(), request)),
+                        service_fn(|request| {
+                            handler_mux(me.sandbox.clone(), me.operation_gate.clone(), request)
+                        }),
                     )
                     .await
                 {
