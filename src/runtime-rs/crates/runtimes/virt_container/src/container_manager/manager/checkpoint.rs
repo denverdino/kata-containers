@@ -53,6 +53,11 @@ fn task_inventory<'a>(
 }
 
 impl CheckpointTasks {
+    pub(super) fn release_stopped_exit_guards(&mut self) {
+        // Teardown does not reconcile an uncertain checkpoint outcome.
+        self.event_guards.clear();
+    }
+
     fn check_owner(&self, operation_id: &str, tasks: &HashSet<String>) -> Result<()> {
         if !self.uncertain.is_empty() {
             return Err(Error::SandboxOperationPrecondition(

@@ -376,11 +376,29 @@ impl ContainerManager for VirtContainerManager {
         match watcher {
             Some(mut watcher) => {
                 info!(logger, "begin wait exit");
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = retired.cancelled() => std::future::pending::<()>().await,
-                        result = watcher.changed() => if result.is_err() { break; },
+                let exited = async {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = retired.cancelled() => std::future::pending::<()>().await,
+                            result = watcher.changed() => if result.is_err() { break; },
+                        }
+                    }
+                };
+                tokio::pin!(exited);
+                tokio::select! {
+                    biased;
+                    _ = &mut exited => {},
+                    _ = self.vmm_exit_confirmed.cancelled() => {
+                        // A retained source checkpoint cannot outlive its VM.
+                        // Let the normal IO waiter publish its actual result;
+                        // prepared restores keep their activation fence.
+                        let mut checkpoint = self.checkpoint.lock().await;
+                        if !self.restore_pending.load(std::sync::atomic::Ordering::Acquire) {
+                            checkpoint.release_stopped_exit_guards();
+                        }
+                        drop(checkpoint);
+                        exited.await;
                     }
                 }
                 info!(logger, "end wait exited");
