@@ -133,9 +133,26 @@ impl Fixture {
             (String::new(), String::new())
         } else {
             let paths = (sid.clone(), format!("{sid}-overhead"));
-            for mount in kata_sys_util::mount::get_mount_points_under("/sys/fs/cgroup")
-                .expect("inspect fixture cgroup mount paths")
-            {
+            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+                .expect("read fixture cgroup mountinfo");
+            let mut cgroup_mounts = 0;
+            for line in mountinfo.lines() {
+                let (fixed, filesystem) = line
+                    .split_once(" - ")
+                    .expect("parse fixture mountinfo separator");
+                let fixed: Vec<_> = fixed.split_whitespace().collect();
+                let filesystem: Vec<_> = filesystem.split_whitespace().collect();
+                assert!(
+                    fixed.len() >= 6 && filesystem.len() >= 3,
+                    "incomplete fixture mountinfo record"
+                );
+                if filesystem[0] != "cgroup" {
+                    continue;
+                }
+                cgroup_mounts += 1;
+                let mount =
+                    std::path::PathBuf::from(kata_sys_util::mount::unescape_mount_field(fixed[4]));
+                assert!(mount.is_absolute(), "fixture cgroup mount path is relative");
                 assert!(
                     !mount
                         .join(&paths.0)
@@ -151,6 +168,7 @@ impl Fixture {
                     "fixture overhead cgroup already exists"
                 );
             }
+            assert!(cgroup_mounts > 0, "non-v2 fixture has no cgroup mounts");
             paths
         };
         let resources = Arc::new(
