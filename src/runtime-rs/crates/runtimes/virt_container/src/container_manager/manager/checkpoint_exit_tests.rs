@@ -68,7 +68,7 @@ async fn serve_agent(listener: UnixListener, exit: Option<u8>, waited: Arc<Notif
                         }
                     }
                     "StartContainer" | "SignalProcess" | "RemoveContainer" | "OnlineCPUMem" => {}
-                    method => panic!("unexpected Agent request {method}"),
+                    method => panic!("unexpected Agent request {}", method),
                 }
                 let bytes = response.write_to_bytes().unwrap();
                 let header: Vec<u8> =
@@ -294,16 +294,20 @@ async fn checkpoint_confirmed_vm_exit_releases_publication_before_shutdown() {
         assert_eq!(event.type_url(), "containerd.events.TaskExit");
         let event = TaskExit::parse_from_bytes(&event.value().unwrap()).unwrap();
         assert_eq!(event.exit_status, exit.unwrap_or(255) as u32);
-        let second = timeout(Duration::from_secs(2), fixture.messages.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(second.action, Action::Shutdown));
         timeout(Duration::from_secs(2), publication)
             .await
-            .unwrap()
+            .expect("source publication must finish after TaskExit")
             .unwrap()
             .unwrap();
+        timeout(Duration::from_secs(2), fixture.sandbox.cleanup())
+            .await
+            .expect("source fixture cleanup must complete")
+            .expect("source fixture cleanup failed");
+        let second = timeout(Duration::from_secs(2), fixture.messages.recv())
+            .await
+            .expect("source Shutdown must follow publication and cleanup")
+            .unwrap();
+        assert!(matches!(second.action, Action::Shutdown));
         fixture.assert_owned(0).await;
     }
 }
@@ -317,16 +321,20 @@ async fn checkpoint_prepared_restore_keeps_wait_fenced_after_vm_exit() {
         .unwrap();
     fixture.sandbox.vmm_exit_confirmed().cancel();
     fixture.sandbox.shutdown().await.unwrap();
-    let message = timeout(Duration::from_secs(2), fixture.messages.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(message.action, Action::Shutdown));
     timeout(Duration::from_secs(2), publication)
         .await
-        .unwrap()
+        .expect("prepared task publication must retire before Shutdown")
         .unwrap()
         .unwrap();
+    timeout(Duration::from_secs(2), fixture.sandbox.cleanup())
+        .await
+        .expect("prepared fixture cleanup must complete")
+        .expect("prepared fixture cleanup failed");
+    let message = timeout(Duration::from_secs(2), fixture.messages.recv())
+        .await
+        .expect("prepared Shutdown must follow retired publication and cleanup")
+        .unwrap();
+    assert!(matches!(message.action, Action::Shutdown));
     fixture.assert_owned(1).await;
     let mut wait = Box::pin(fixture.manager.wait_process(&fixture.process));
     std::future::poll_fn(|cx| {
