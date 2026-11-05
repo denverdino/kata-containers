@@ -47,6 +47,7 @@ pub struct VirtContainerManager {
     checkpoint_agent_verified: OnceCell<checkpoint::AgentSnapshotFeatures>,
     oom_notifier: Arc<CrioOomNotifier>,
     restore_pending: Arc<std::sync::atomic::AtomicBool>,
+    vmm_exit_confirmed: tokio_util::sync::CancellationToken,
     checkpoint: tokio::sync::Mutex<checkpoint::CheckpointTasks>,
     create: tokio::sync::Mutex<()>,
 }
@@ -76,6 +77,7 @@ impl VirtContainerManager {
         resource_manager: Arc<ResourceManager>,
         oom_notifier: Arc<CrioOomNotifier>,
         restore_pending: Arc<std::sync::atomic::AtomicBool>,
+        vmm_exit_confirmed: tokio_util::sync::CancellationToken,
     ) -> Self {
         Self {
             sid: sid.to_string(),
@@ -88,6 +90,7 @@ impl VirtContainerManager {
             checkpoint_agent_verified: OnceCell::new(),
             oom_notifier,
             restore_pending,
+            vmm_exit_confirmed,
             checkpoint: Default::default(),
             create: Default::default(),
         }

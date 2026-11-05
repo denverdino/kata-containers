@@ -206,6 +206,7 @@ impl RuntimeHandler for VirtContainer {
             resource_manager,
             sandbox.oom_notifier(),
             sandbox.restore_pending(),
+            sandbox.vmm_exit_confirmed(),
         );
         let sandbox = Arc::new(sandbox);
         let container_manager = Arc::new(container_manager);

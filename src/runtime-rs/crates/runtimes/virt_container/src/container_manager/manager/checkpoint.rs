@@ -682,3 +682,7 @@ mod tests {
         assert!(session.frozen.contains("main"));
     }
 }
+
+#[cfg(test)]
+#[path = "checkpoint_exit_tests.rs"]
+mod exit_tests;
