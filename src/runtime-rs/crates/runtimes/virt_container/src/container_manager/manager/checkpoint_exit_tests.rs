@@ -123,8 +123,36 @@ impl Fixture {
             .await
             .unwrap(),
         );
-        // An empty restored path owns no host cgroup. The guarded destroy
-        // path preserves the hierarchy root; no VM or limits are registered.
+        // Only unified v2 protects an empty path from hierarchy-root deletion.
+        // Match the cgroup manager's statfs detection without adding ownership.
+        let unified = nix::sys::statfs::statfs("/sys/fs/cgroup")
+            .expect("inspect the fixture cgroup hierarchy")
+            .filesystem_type()
+            == nix::sys::statfs::CGROUP2_SUPER_MAGIC;
+        let (cgroup_path, overhead_path) = if unified {
+            (String::new(), String::new())
+        } else {
+            let paths = (sid.clone(), format!("{sid}-overhead"));
+            for mount in kata_sys_util::mount::get_mount_points_under("/sys/fs/cgroup")
+                .expect("inspect fixture cgroup mount paths")
+            {
+                assert!(
+                    !mount
+                        .join(&paths.0)
+                        .try_exists()
+                        .expect("inspect fixture cgroup path"),
+                    "fixture cgroup already exists"
+                );
+                assert!(
+                    !mount
+                        .join(&paths.1)
+                        .try_exists()
+                        .expect("inspect fixture overhead path"),
+                    "fixture overhead cgroup already exists"
+                );
+            }
+            paths
+        };
         let resources = Arc::new(
             ResourceManager::restore(
                 ManagerArgs {
@@ -135,8 +163,8 @@ impl Fixture {
                 },
                 ResourceState {
                     cgroup_state: Some(CgroupState {
-                        path: Some(String::new()),
-                        overhead_path: Some(String::new()),
+                        path: Some(cgroup_path),
+                        overhead_path: Some(overhead_path),
                         ..Default::default()
                     }),
                     ..Default::default()
