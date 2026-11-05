@@ -123,8 +123,8 @@ impl Fixture {
             .await
             .unwrap(),
         );
-        // Restore only manager ownership of absent groups. This never joins or
-        // creates a host cgroup, starts a VM, or registers resource limits.
+        // An empty restored path owns no host cgroup. The guarded destroy
+        // path preserves the hierarchy root; no VM or limits are registered.
         let resources = Arc::new(
             ResourceManager::restore(
                 ManagerArgs {
@@ -135,8 +135,8 @@ impl Fixture {
                 },
                 ResourceState {
                     cgroup_state: Some(CgroupState {
-                        path: Some(sid.clone()),
-                        overhead_path: Some(format!("{sid}-overhead")),
+                        path: Some(String::new()),
+                        overhead_path: Some(String::new()),
                         ..Default::default()
                     }),
                     ..Default::default()
