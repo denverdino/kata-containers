@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Opaque bounded file inventory for Worker transport. SHA-256 is admitted at
-//! persistence/transfer boundaries; this seal records layout and logical sizes.
+//! Opaque bounded file inventory for Worker transport.
+//! This seal records layout and logical sizes.
 
 use super::storage_descriptor::{open_child, seal_document, verify_root};
 use anyhow::{ensure, Result};

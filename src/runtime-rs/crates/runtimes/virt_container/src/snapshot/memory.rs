@@ -326,7 +326,7 @@ impl Manifest {
 
     fn load_admitted(
         root: &SnapshotSource,
-        verified_snapshot: bool,
+        transferred_snapshot: bool,
         verified_assets: Option<&HashMap<String, String>>,
     ) -> Result<Self> {
         verify_root(root)?;
@@ -356,7 +356,7 @@ impl Manifest {
         for (name, expected) in &mut manifest.native_files {
             let shape = Shape::of(&hypervisor::snapshot::open_native_file(&native, name)?)?;
             ensure!(
-                if verified_snapshot {
+                if transferred_snapshot {
                     expected.bytes == shape.bytes
                 } else {
                     *expected == shape
@@ -864,7 +864,7 @@ impl SandboxCheckpointRestore for KataSnapshot {
         let manifest = if context.operation.plan.fidelity == Fidelity::Memory {
             let manifest = Manifest::load_admitted(
                 &root,
-                options.verified_snapshot,
+                options.transferred_snapshot,
                 options.asset_digests.as_ref(),
             )?;
             ensure!(

@@ -72,8 +72,8 @@ pub struct RestoreOptions {
     pub stage: RestoreStage,
     pub operation_id: Option<String>,
     pub storage_plan: Option<String>,
-    /// Asserted only by the trusted caller after SHA-256 verification at transfer.
-    pub verified_snapshot: bool,
+    /// Asserted by the trusted caller after completing snapshot transfer.
+    pub transferred_snapshot: bool,
     pub asset_digests: Option<HashMap<String, String>>,
 }
 
@@ -202,14 +202,14 @@ impl RestoreOptions {
         };
         let operation_id = operation_id(options)?;
         let storage_plan = storage_plan(options)?;
-        let verified_snapshot = match options.get(ADMISSION_OPTION).map(String::as_str) {
+        let transferred_snapshot = match options.get(ADMISSION_OPTION).map(String::as_str) {
             None => false,
-            Some("sha256-verified") => true,
+            Some("transferred") => true,
             Some(_) => return Err(invalid("unknown snapshot admission")),
         };
         let asset_digests = asset_digests(options)?;
-        if verified_snapshot && asset_digests.is_none() {
-            return Err(invalid("verified admission requires asset digests"));
+        if transferred_snapshot && asset_digests.is_none() {
+            return Err(invalid("transferred admission requires asset digests"));
         }
         if stage != RestoreStage::Single && operation_id.is_none() {
             return Err(invalid("staged restore requires operation-id"));
@@ -218,7 +218,7 @@ impl RestoreOptions {
             stage,
             operation_id,
             storage_plan,
-            verified_snapshot,
+            transferred_snapshot,
             asset_digests,
         })
     }
@@ -391,9 +391,13 @@ mod tests {
             )
             .unwrap();
             let valid = HashMap::from([
-                (ADMISSION_OPTION.into(), "sha256-verified".into()),
+                (ADMISSION_OPTION.into(), "transferred".into()),
                 (ASSET_DIGESTS_OPTION.into(), digests.clone()),
             ]);
+            assert!(RestoreOptions::parse(&valid).unwrap().transferred_snapshot);
+            let mut obsolete = valid.clone();
+            obsolete.insert(ADMISSION_OPTION.into(), "sha256-verified".into());
+            assert!(RestoreOptions::parse(&obsolete).is_err());
             assert_eq!(
                 RestoreOptions::parse(&valid)
                     .unwrap()
@@ -405,7 +409,7 @@ mod tests {
             let local =
                 RestoreOptions::parse(&HashMap::from([(ASSET_DIGESTS_OPTION.into(), digests)]))
                     .unwrap();
-            assert!(!local.verified_snapshot);
+            assert!(!local.transferred_snapshot);
             assert_eq!(local.asset_digests.unwrap().len(), count);
             let capture = HashMap::from([(
                 ASSET_DIGESTS_OPTION.into(),
@@ -422,9 +426,9 @@ mod tests {
         }
         for options in [
             HashMap::from([(ADMISSION_OPTION.into(), "trusted".into())]),
-            HashMap::from([(ADMISSION_OPTION.into(), "sha256-verified".into())]),
+            HashMap::from([(ADMISSION_OPTION.into(), "transferred".into())]),
             HashMap::from([
-                (ADMISSION_OPTION.into(), "sha256-verified".into()),
+                (ADMISSION_OPTION.into(), "transferred".into()),
                 (ASSET_DIGESTS_OPTION.into(), "{}".into()),
             ]),
         ] {
