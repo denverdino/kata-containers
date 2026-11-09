@@ -224,6 +224,26 @@ impl<AS: DbsGuestAddressSpace, Q: QueueT + Send, R: GuestMemoryRegion + Send + S
 }
 
 impl<AS: DbsGuestAddressSpace, Q: QueueT + Send, R: GuestMemoryRegion> NetEpollHandler<AS, Q, R> {
+    fn update_tap_interest(&mut self, ops: &mut EventOps) {
+        // A deferred frame waits for guest buffers or limiter budget. Capture
+        // remains a separate blocker even after those resources recover.
+        let suspended =
+            self.capture.is_held() || self.rx.deferred_frame || self.rx.rate_limiter.is_blocked();
+        if suspended == self.tap_suspended {
+            return;
+        }
+        let event = Events::with_data(&self.tap, RX_TAP_EVENT, EventSet::IN);
+        let result = if suspended {
+            ops.remove(event)
+        } else {
+            ops.add(event)
+        };
+        match result {
+            Ok(()) => self.tap_suspended = suspended,
+            Err(e) => error!("{}: failed to update TAP RX interest: {:?}", self.id, e),
+        }
+    }
+
     fn request_hold(
         &mut self,
         generation: CaptureGeneration,
@@ -319,74 +339,82 @@ impl<AS: DbsGuestAddressSpace, Q: QueueT + Send, R: GuestMemoryRegion> NetEpollH
         if self.capture.is_held() {
             return false;
         }
-        let mut next_desc;
-        let mut desc_chain;
-        let mut write_count = 0;
+        // Bound retries so malformed guest buffers cannot pin the event loop.
+        for _ in 0..self.rx.queue.max_size() {
+            let mut next_desc;
+            let mut desc_chain;
+            let mut write_count = 0;
 
-        {
-            let queue = &mut self.rx.queue.queue_mut().lock();
-            let mut iter = match queue.iter(mem) {
-                Err(e) => {
-                    error!("{}: failed to process queue. {}", self.id, e);
-                    return false;
-                }
-                Ok(iter) => iter,
-            };
-            desc_chain = match iter.next() {
-                Some(v) => v,
-                None => return false,
-            };
-            next_desc = desc_chain.next();
+            {
+                let queue = &mut self.rx.queue.queue_mut().lock();
+                let mut iter = match queue.iter(mem) {
+                    Err(e) => {
+                        error!("{}: failed to process queue. {}", self.id, e);
+                        return false;
+                    }
+                    Ok(iter) => iter,
+                };
+                desc_chain = match iter.next() {
+                    Some(v) => v,
+                    None => return false,
+                };
+                next_desc = desc_chain.next();
 
-            // Copy from frame into buffer, which may span multiple descriptors.
-            loop {
-                match next_desc {
-                    Some(desc) => {
-                        if !desc.is_write_only() {
-                            self.metrics.rx_fails.inc();
-                            debug!("{}: receiving buffer is not write-only", self.id);
-                            break;
-                        }
-
-                        let limit = cmp::min(write_count + desc.len() as usize, self.rx.bytes_read);
-                        let source_slice = &self.rx.frame_buf[write_count..limit];
-                        match mem.write(source_slice, desc.addr()) {
-                            Ok(sz) => write_count += sz,
-                            Err(e) => {
+                // Copy from frame into buffer, which may span multiple descriptors.
+                loop {
+                    match next_desc {
+                        Some(desc) => {
+                            if !desc.is_write_only() {
                                 self.metrics.rx_fails.inc();
-                                debug!("{}: failed to write guest memory slice, {:?}", self.id, e);
+                                debug!("{}: receiving buffer is not write-only", self.id);
                                 break;
                             }
-                        };
 
-                        if write_count >= self.rx.bytes_read {
+                            let limit =
+                                cmp::min(write_count + desc.len() as usize, self.rx.bytes_read);
+                            let source_slice = &self.rx.frame_buf[write_count..limit];
+                            match mem.write(source_slice, desc.addr()) {
+                                Ok(sz) => write_count += sz,
+                                Err(e) => {
+                                    self.metrics.rx_fails.inc();
+                                    debug!(
+                                        "{}: failed to write guest memory slice, {:?}",
+                                        self.id, e
+                                    );
+                                    break;
+                                }
+                            };
+
+                            if write_count >= self.rx.bytes_read {
+                                break;
+                            }
+                            next_desc = desc_chain.next();
+                        }
+                        None => {
+                            self.metrics.rx_fails.inc();
+                            debug!("{}: receiving buffer is too small", self.id);
                             break;
                         }
-                        next_desc = desc_chain.next();
-                    }
-                    None => {
-                        self.metrics.rx_fails.inc();
-                        debug!("{}: receiving buffer is too small", self.id);
-                        break;
                     }
                 }
             }
+            self.rx
+                .queue
+                .add_used(mem, desc_chain.head_index(), write_count as u32);
+
+            // Mark that we have at least one pending packet and we need to interrupt the guest.
+            self.rx.deferred_irqs = true;
+
+            // Current descriptor chain is too small, need a bigger one.
+            if write_count < self.rx.bytes_read {
+                continue;
+            }
+
+            self.metrics.rx_bytes_count.add(write_count);
+            self.metrics.rx_packets_count.inc();
+            return true;
         }
-        self.rx
-            .queue
-            .add_used(mem, desc_chain.head_index(), write_count as u32);
-
-        // Mark that we have at least one pending packet and we need to interrupt the guest.
-        self.rx.deferred_irqs = true;
-
-        // Current descriptor chain is too small, need a bigger one.
-        if write_count < self.rx.bytes_read {
-            return false;
-        }
-
-        self.metrics.rx_bytes_count.add(write_count);
-        self.metrics.rx_packets_count.inc();
-        true
+        false
     }
 
     // Sends frame to the host TAP.
@@ -591,13 +619,8 @@ impl<AS: DbsGuestAddressSpace, Q: QueueT + Send, R: GuestMemoryRegion> MutEventS
         if self.capture.is_held() && events.data() != PATCH_RATE_LIMITER_EVENT {
             // Drain notifications, but preserve every unconsumed descriptor. A
             // readable TAP must be removed to avoid spinning the shared loop.
+            self.update_tap_interest(ops);
             match events.data() {
-                RX_TAP_EVENT if !self.tap_suspended => {
-                    match ops.remove(Events::with_data(&self.tap, RX_TAP_EVENT, EventSet::IN)) {
-                        Ok(()) => self.tap_suspended = true,
-                        Err(e) => error!("{}: failed to suspend TAP for capture: {:?}", self.id, e),
-                    }
-                }
                 RX_QUEUE_EVENT => {
                     let _ = self.rx.queue.consume_event();
                 }
@@ -613,12 +636,6 @@ impl<AS: DbsGuestAddressSpace, Q: QueueT + Send, R: GuestMemoryRegion> MutEventS
                 _ => {}
             }
             return;
-        }
-        if self.tap_suspended && !self.capture.is_held() {
-            match ops.add(Events::with_data(&self.tap, RX_TAP_EVENT, EventSet::IN)) {
-                Ok(()) => self.tap_suspended = false,
-                Err(e) => error!("{}: failed to restore TAP after capture: {:?}", self.id, e),
-            }
         }
         let guard = self.config.lock_guest_memory();
         let mem = guard.deref();
@@ -643,7 +660,7 @@ impl<AS: DbsGuestAddressSpace, Q: QueueT + Send, R: GuestMemoryRegion> MutEventS
 
                 // While limiter is blocked, don't process any more incoming.
                 if self.rx.rate_limiter.is_blocked() {
-                    // TODO: this may cause busy loop when rate limiting.
+                    // TAP interest is suspended below until the limiter wakes us.
                     // Process a deferred frame first if available. Don't read from tap again
                     // until we manage to receive this deferred frame.
                 } else if self.rx.deferred_frame {
@@ -725,19 +742,14 @@ impl<AS: DbsGuestAddressSpace, Q: QueueT + Send, R: GuestMemoryRegion> MutEventS
             }
             _ => error!("{}: unknown epoll event slot {}", self.id, events.data()),
         }
+        self.update_tap_interest(ops);
     }
 
     fn init(&mut self, ops: &mut EventOps) {
         trace!(target: "virtio-net", "{}: NetEpollHandler::init()", self.id);
 
-        if self.capture.is_held() {
-            self.tap_suspended = true;
-        } else {
-            let events = Events::with_data(&self.tap, RX_TAP_EVENT, EventSet::IN);
-            if let Err(e) = ops.add(events) {
-                error!("{}: failed to register TAP RX event, {:?}", self.id, e);
-            }
-        }
+        self.tap_suspended = true;
+        self.update_tap_interest(ops);
 
         let events =
             Events::with_data(self.rx.queue.eventfd.as_ref(), RX_QUEUE_EVENT, EventSet::IN);
@@ -1291,6 +1303,254 @@ mod tests {
             vec![2, 5, 6],
             "only RX payload and both used rings may be dirty"
         );
+    }
+
+    #[test]
+    fn rx_backpressure_stops_readable_tap_polling() {
+        assert_ne!(
+            std::fs::read_link("/proc/self/ns/net").unwrap(),
+            std::path::PathBuf::from(std::env::var("AENV_M2_HOST_NETNS").unwrap()),
+            "run this fixture in an isolated network namespace"
+        );
+        let mem = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap());
+        let tap = Tap::open_named("rxpressure0", false).unwrap();
+        let mut net = create_net_epoll_handler_with_memory("rx-pressure".into(), mem.clone(), tap);
+        let rx = VirtQueue::new(GuestAddress(0), &mem, 16);
+        net.rx.queue.queue = rx.create_queue();
+        net.tap.enable().unwrap();
+        assert!(std::process::Command::new("ip")
+            .args(["addr", "add", "192.0.2.1/24", "dev", "rxpressure0"])
+            .status()
+            .unwrap()
+            .success());
+        let socket = std::net::UdpSocket::bind("192.0.2.1:0").unwrap();
+        // Two unresolved neighbors queue two real ARP frames on the TAP.
+        socket.send_to(b"first", "192.0.2.2:9").unwrap();
+        socket.send_to(b"second", "192.0.2.3:9").unwrap();
+        let handler = Arc::new(Mutex::new(net));
+        let manager = EpollManager::default();
+        manager.add_subscriber(Box::new(NetSubscriber(handler.clone())));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !handler.lock().unwrap().rx.deferred_frame {
+            assert!(Instant::now() < deadline, "TAP did not receive a frame");
+            manager.handle_events(100).unwrap();
+        }
+        assert_eq!(
+            manager.handle_events(0).unwrap(),
+            0,
+            "blocked RX must not spin on the readable TAP"
+        );
+    }
+
+    #[test]
+    fn rx_backpressure_waits_for_guest_buffers() {
+        let mut net = capture_net_fixture();
+        let mem = net.config.vm_as.clone();
+        let rx = VirtQueue::new(GuestAddress(0), &mem, 16);
+        rx.dtable(0).set(0x2000, 64, VIRTQ_DESC_F_WRITE, 0);
+        net.rx.queue.queue = rx.create_queue();
+        let handler = Arc::new(Mutex::new(net));
+        let manager = EpollManager::default();
+        let id = manager.add_subscriber(Box::new(NetSubscriber(handler.clone())));
+
+        for index in 0..2 {
+            {
+                let mut events = manager.mgr.lock().unwrap();
+                let mut ops = events.event_ops(id).unwrap();
+                let mut net = handler.lock().unwrap();
+                net.rx.deferred_frame = true;
+                net.rx.bytes_read = 64;
+                net.rx.frame_buf[..64].fill(0xe7);
+                let tap_event = Events::with_data(&net.tap, RX_TAP_EVENT, EventSet::IN);
+                net.process(tap_event, &mut ops);
+                assert!(
+                    net.tap_suspended,
+                    "unreadable guest queue must stop TAP polling"
+                );
+                assert!(ops.remove(tap_event).is_err(), "TAP must leave epoll");
+                assert!(net.rx.deferred_frame);
+                net.tx.queue.generate_event().unwrap();
+                let tx =
+                    Events::with_data(net.tx.queue.eventfd.as_ref(), TX_QUEUE_EVENT, EventSet::IN);
+                net.process(tx, &mut ops);
+                assert!(net.tap_suspended, "TX must not rearm blocked RX");
+            }
+            rx.avail.ring(index).store(0);
+            rx.avail.idx().store(index + 1);
+            handler.lock().unwrap().rx.queue.generate_event().unwrap();
+            manager.handle_events(0).unwrap();
+            let net = handler.lock().unwrap();
+            assert!(!net.rx.deferred_frame);
+            assert!(!net.tap_suspended);
+            assert_eq!(rx.used.idx().load(), index + 1);
+            let mut received = [0; 64];
+            mem.read_slice(&mut received, GuestAddress(0x2000)).unwrap();
+            assert_eq!(received, [0xe7; 64]);
+            let mut events = manager.mgr.lock().unwrap();
+            let mut ops = events.event_ops(id).unwrap();
+            let tap = Events::with_data(&net.tap, RX_TAP_EVENT, EventSet::IN);
+            ops.remove(tap).unwrap();
+            ops.add(tap).unwrap();
+        }
+    }
+
+    fn wait_for_rx_budget(
+        manager: &EpollManager,
+        handler: &Arc<Mutex<NetEpollHandler<Arc<GuestMemoryMmap>>>>,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while handler.lock().unwrap().rx.rate_limiter.is_blocked() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "RX limiter did not recover");
+            manager
+                .handle_events(remaining.as_millis().max(1) as i32)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn rx_backpressure_uses_already_available_buffers() {
+        let mut net = capture_net_fixture();
+        let mem = net.config.vm_as.clone();
+        let rx = VirtQueue::new(GuestAddress(0), &mem, 16);
+        rx.dtable(0).set(0x2000, 1, VIRTQ_DESC_F_WRITE, 0);
+        rx.dtable(1).set(0x3000, 64, VIRTQ_DESC_F_WRITE, 0);
+        rx.avail.ring(0).store(0);
+        rx.avail.ring(1).store(1);
+        rx.avail.idx().store(2);
+        net.rx.queue.queue = rx.create_queue();
+        net.rx.deferred_frame = true;
+        let handler = Arc::new(Mutex::new(net));
+        let manager = EpollManager::default();
+        let id = manager.add_subscriber(Box::new(NetSubscriber(handler.clone())));
+        let mut events = manager.mgr.lock().unwrap();
+        let mut ops = events.event_ops(id).unwrap();
+        let mut net = handler.lock().unwrap();
+        let tap = Events::with_data(&net.tap, RX_TAP_EVENT, EventSet::IN);
+        net.process(tap, &mut ops);
+        assert!(
+            !net.rx.deferred_frame,
+            "available buffers must not wait for another kick"
+        );
+        assert_eq!(rx.used.idx().load(), 2);
+        let mut received = [0; 64];
+        mem.read_slice(&mut received, GuestAddress(0x3000)).unwrap();
+        assert_eq!(received, [0xe7; 64]);
+    }
+
+    #[test]
+    fn rx_backpressure_waits_for_rate_limiter() {
+        for empty in [false, true] {
+            let mut net = capture_net_fixture();
+            net.rx.rate_limiter = RateLimiter::new(0, 0, 0, 1, 0, 1000).unwrap();
+            let mem = net.config.vm_as.clone();
+            let rx = VirtQueue::new(GuestAddress(0), &mem, 16);
+            rx.dtable(0).set(0x2000, 64, VIRTQ_DESC_F_WRITE, 0);
+            rx.avail.ring(0).store(0);
+            rx.avail.idx().store(if empty { 0 } else { 1 });
+            net.rx.queue.queue = rx.create_queue();
+            let handler = Arc::new(Mutex::new(net));
+            let manager = EpollManager::default();
+            let id = manager.add_subscriber(Box::new(NetSubscriber(handler.clone())));
+            {
+                let mut events = manager.mgr.lock().unwrap();
+                let mut ops = events.event_ops(id).unwrap();
+                let mut net = handler.lock().unwrap();
+                assert!(net.rx.rate_limiter.consume(1, TokenType::Ops));
+                assert!(!net.rx.rate_limiter.consume(1, TokenType::Ops));
+                net.rx.deferred_frame = true;
+                let tap_event = Events::with_data(&net.tap, RX_TAP_EVENT, EventSet::IN);
+                net.process(tap_event, &mut ops);
+                assert!(net.tap_suspended, "blocked limiter must stop TAP polling");
+                assert!(ops.remove(tap_event).is_err());
+                net.rx.rate_limiter.manual_replenish(1, TokenType::Ops);
+            }
+            // Wait for the actual timer notification, not a fixed sleep.
+            wait_for_rx_budget(&manager, &handler);
+            if empty {
+                let net = handler.lock().unwrap();
+                assert!(!net.rx.rate_limiter.is_blocked());
+                assert!(net.rx.deferred_frame);
+                assert!(net.tap_suspended, "timer must not rearm an empty queue");
+                rx.avail.idx().store(1);
+                net.rx.queue.generate_event().unwrap();
+                drop(net);
+                manager.handle_events(0).unwrap();
+            }
+            let net = handler.lock().unwrap();
+            assert!(!net.rx.rate_limiter.is_blocked());
+            assert!(!net.rx.deferred_frame);
+            assert!(!net.tap_suspended);
+            assert_eq!(
+                net.config
+                    .vm_as
+                    .read_obj::<u16>(GuestAddress(0x12a))
+                    .unwrap(),
+                1
+            );
+            let mut events = manager.mgr.lock().unwrap();
+            let mut ops = events.event_ops(id).unwrap();
+            let tap = Events::with_data(&net.tap, RX_TAP_EVENT, EventSet::IN);
+            ops.remove(tap).unwrap();
+            ops.add(tap).unwrap();
+        }
+    }
+
+    #[test]
+    fn rx_backpressure_capture_and_limiter_recover_independently() {
+        for release_first in [false, true] {
+            let mut net = capture_net_fixture();
+            net.rx.rate_limiter = RateLimiter::new(0, 0, 0, 1, 0, 1000).unwrap();
+            assert!(net.rx.rate_limiter.consume(1, TokenType::Ops));
+            assert!(!net.rx.rate_limiter.consume(1, TokenType::Ops));
+            net.rx.deferred_frame = true;
+            let handler = Arc::new(Mutex::new(net));
+            let control = NetCaptureControl(handler.clone());
+            let manager = EpollManager::default();
+            let id = manager.add_subscriber(Box::new(NetSubscriber(handler.clone())));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            control
+                .request_hold(CaptureGeneration(1), deadline)
+                .unwrap();
+            if release_first {
+                control
+                    .resume_capture(CaptureGeneration(1), deadline)
+                    .unwrap();
+                // Deliver only the queue kick; the limiter has not acknowledged its timer.
+                let mut events = manager.mgr.lock().unwrap();
+                let mut ops = events.event_ops(id).unwrap();
+                let mut net = handler.lock().unwrap();
+                let kick =
+                    Events::with_data(net.rx.queue.eventfd.as_ref(), RX_QUEUE_EVENT, EventSet::IN);
+                net.process(kick, &mut ops);
+                assert!(net.tap_suspended);
+                net.tx.queue.consume_event().unwrap();
+            }
+            handler
+                .lock()
+                .unwrap()
+                .rx
+                .rate_limiter
+                .manual_replenish(1, TokenType::Ops);
+            wait_for_rx_budget(&manager, &handler);
+            {
+                let net = handler.lock().unwrap();
+                assert!(!net.rx.rate_limiter.is_blocked());
+                assert_eq!(net.tap_suspended, !release_first);
+            }
+            if !release_first {
+                control
+                    .resume_capture(CaptureGeneration(1), deadline)
+                    .unwrap();
+                manager.handle_events(0).unwrap();
+            }
+            let mut events = manager.mgr.lock().unwrap();
+            let mut ops = events.event_ops(id).unwrap();
+            let net = handler.lock().unwrap();
+            assert!(!net.tap_suspended);
+            ops.remove(Events::with_data(&net.tap, RX_TAP_EVENT, EventSet::IN))
+                .unwrap();
+        }
     }
 
     #[test]
