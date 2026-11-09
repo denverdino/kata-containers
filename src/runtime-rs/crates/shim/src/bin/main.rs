@@ -6,7 +6,9 @@
 
 use std::{
     ffi::{OsStr, OsString},
+    fs::File,
     io::Write,
+    os::fd::{FromRawFd, OwnedFd},
     path::PathBuf,
 };
 
@@ -16,9 +18,14 @@ use containerd_shim_protos::{
     types::introspection::{RuntimeInfo, RuntimeVersion},
 };
 use nix::{
+    errno::Errno,
+    fcntl::{fcntl, FcntlArg},
     mount::{mount, MsFlags},
     sched::{self, CloneFlags},
-    sys::signal::{signal, SigHandler, Signal},
+    sys::{
+        resource::{getrlimit, Resource},
+        signal::{signal, SigHandler, Signal},
+    },
 };
 use shim::{config, Args, Error, ShimExecutor};
 
@@ -153,6 +160,32 @@ fn show_info() -> Result<()> {
     Ok(())
 }
 
+fn reserve_descriptors() -> Result<()> {
+    let (limit, _) = getrlimit(Resource::RLIMIT_NOFILE).context("get descriptor limit")?;
+    if limit <= 64 {
+        return Ok(());
+    }
+
+    // Grow the fd table before threads share it. Later growth can wait for an
+    // RCU grace period while constructing the VM. Closing the temporary fd
+    // retains table capacity without changing the descriptor limit.
+    let source = File::open("/dev/null").context("open descriptor reservation source")?;
+    match fcntl(
+        &source,
+        FcntlArg::F_DUPFD_CLOEXEC((limit.min(256) - 1) as i32),
+    ) {
+        Ok(fd) => {
+            // SAFETY: F_DUPFD_CLOEXEC returned a new descriptor owned here.
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        // All slots at or above the requested index are already occupied, so
+        // the table already has the required capacity.
+        Err(Errno::EMFILE) => {}
+        Err(error) => return Err(error).context("reserve descriptor capacity"),
+    }
+    Ok(())
+}
+
 fn get_tokio_runtime() -> Result<tokio::runtime::Runtime> {
     let worker_threads = std::env::var(ENV_TOKIO_RUNTIME_WORKER_THREADS)
         .unwrap_or_default()
@@ -184,6 +217,7 @@ fn real_main() -> Result<()> {
             rt.block_on(shim.delete())?;
         }
         Action::Run(args) => {
+            reserve_descriptors()?;
             // set mnt namespace
             // need setup before other async call
             setup_mnt().context("setup mnt")?;
@@ -243,4 +277,67 @@ fn setup_mnt() -> Result<()> {
     )
     .context("mount with shared")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::sys::resource::setrlimit;
+    use std::{fs, process::Command};
+
+    #[test]
+    fn descriptor_reservation_preserves_limits_and_open_files() {
+        const CASE: &str = "KATA_TEST_DESCRIPTOR_RESERVATION";
+        let Ok(case) = std::env::var(CASE) else {
+            for case in ["64", "128", "256", "1024", "occupied"] {
+                assert!(Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "tests::descriptor_reservation_preserves_limits_and_open_files",
+                    ])
+                    .env(CASE, case)
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+            return;
+        };
+
+        // Each limit change runs in its own test process.
+        let (_, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+        let requested = if case == "occupied" {
+            256
+        } else {
+            case.parse().unwrap()
+        };
+        let limit = std::cmp::min(requested, hard);
+        setrlimit(Resource::RLIMIT_NOFILE, limit, hard).unwrap();
+        let file = File::open("/dev/null").unwrap();
+        let occupied = if case == "occupied" {
+            let fd = fcntl(&file, FcntlArg::F_DUPFD_CLOEXEC((limit - 1) as i32)).unwrap();
+            // SAFETY: the duplicate is owned by this test process.
+            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        } else {
+            None
+        };
+        let before = fs::read_dir("/proc/self/fd").unwrap().count();
+        reserve_descriptors().unwrap();
+        assert_eq!(fs::read_dir("/proc/self/fd").unwrap().count(), before);
+        assert_eq!(getrlimit(Resource::RLIMIT_NOFILE).unwrap(), (limit, hard));
+        fcntl(&file, FcntlArg::F_GETFD).unwrap();
+        if let Some(fd) = occupied.as_ref() {
+            fcntl(fd, FcntlArg::F_GETFD).unwrap();
+        }
+        if limit > 64 {
+            let status = fs::read_to_string("/proc/self/status").unwrap();
+            let capacity: u64 = status
+                .lines()
+                .find_map(|line| line.strip_prefix("FDSize:"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(capacity >= limit.min(256));
+        }
+    }
 }
