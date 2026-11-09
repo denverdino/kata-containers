@@ -107,10 +107,7 @@ impl crate::snapshot::SnapshotHypervisor for Dragonball {
             let parent = std::sync::Arc::new(super::memory::MemoryParent::load(
                 directory, &state, budget,
             )?);
-            if state.memory_delta.is_some() {
-                files.memory = std::sync::Arc::new(parent.materialize(deadline)?);
-                files.memory_mode = dragonball::snapshot::capture::MemorySnapshotMode::Materialized;
-            }
+            parent.restore_files(&mut files);
             let devices = state
                 .device_states
                 .pmem

@@ -248,6 +248,13 @@ impl Vm {
                     "output aliases live snapshot backing".into(),
                 ));
             }
+            for layer in &source.memory_layers {
+                if same_file(file, &layer.file)? {
+                    return Err(SnapshotError::InvalidSnapshot(
+                        "output aliases live memory layer".into(),
+                    ));
+                }
+            }
         }
         if let Some(memory) = self.address_space.vm_memory() {
             for region in memory.iter() {
@@ -605,6 +612,13 @@ impl Vm {
                 state.memory_state.as_ref().unwrap(),
                 &files.memory,
             )))?;
+            self.address_space
+                .apply_memory_layers(
+                    state.memory_state.as_ref().unwrap(),
+                    &files.memory_layers,
+                    deadline,
+                )
+                .map_err(StartMicroVmError::AddressManagerError)?;
             memory_us = started.elapsed().as_micros() as u64;
             let vm_as = self
                 .vm_as()
@@ -725,8 +739,8 @@ impl Vm {
         let state: MicrovmState =
             serde_json::from_value(value).map_err(crate::snapshot::PersistError::from)?;
         match (&state.memory_delta, files.memory_mode) {
-            (None, MemorySnapshotMode::Complete) => {}
-            (Some(delta), MemorySnapshotMode::Materialized) => {
+            (None, MemorySnapshotMode::Complete) if files.memory_layers.is_empty() => {}
+            (Some(delta), MemorySnapshotMode::Layered) => {
                 let memory = state
                     .memory_state
                     .as_ref()
@@ -735,16 +749,28 @@ impl Vm {
                     sum.checked_add(region.size)
                         .ok_or_else(|| SnapshotError::InvalidSnapshot("RAM size overflow".into()))
                 })?;
-                delta.validate(bytes, delta.data_bytes)?;
-                if files.memory.metadata()?.len() != bytes {
+                if files.memory.metadata()?.len() != bytes
+                    || files.memory_layers.is_empty()
+                    || files.memory_layers.len() > 7
+                    || files.memory_layers.last().map(|layer| &layer.delta) != Some(delta)
+                {
                     return Err(SnapshotError::InvalidSnapshot(
-                        "materialized RAM has an incorrect length".into(),
+                        "layered RAM base or chain differs".into(),
                     ));
+                }
+                for layer in &files.memory_layers {
+                    let metadata = layer.file.metadata()?;
+                    if !metadata.is_file() || same_file(&files.memory, &layer.file)? {
+                        return Err(SnapshotError::InvalidSnapshot(
+                            "invalid layered RAM backing".into(),
+                        ));
+                    }
+                    layer.delta.validate(bytes, metadata.len())?;
                 }
             }
             _ => {
                 return Err(SnapshotError::InvalidSnapshot(
-                    "incremental RAM must be explicitly materialized before restore".into(),
+                    "incremental RAM requires an explicit immutable layer chain".into(),
                 ))
             }
         }
@@ -2433,10 +2459,16 @@ pub(super) mod tests {
             assert_eq!(bytes, [0; 4096]);
             view.as_file().read_exact_at(&mut bytes, 0x7000).unwrap();
             assert_eq!(bytes, [0x4c; 4096]);
-            let mut materialized = output.clone();
-            materialized.memory = Arc::new(view.as_file().try_clone().unwrap());
-            materialized.memory_mode = MemorySnapshotMode::Materialized;
-            vm.read_held_snapshot(&materialized).unwrap();
+            let mut layered = output.clone();
+            layered.memory = input.memory.clone();
+            layered.memory_mode = MemorySnapshotMode::Layered;
+            layered
+                .memory_layers
+                .push(crate::snapshot::capture::MemoryLayer {
+                    file: output.memory.clone(),
+                    delta: change.clone(),
+                });
+            vm.read_held_snapshot(&layered).unwrap();
             let mut invalid = change.clone();
             invalid.zero_ranges[0].image_offset = 0x7000;
             assert!(invalid
@@ -2447,6 +2479,112 @@ pub(super) mod tests {
             // Repeated capture still includes all changes against the same base.
             vm.export_held_snapshot(1, deadline(), &output).unwrap();
             assert_eq!(output.memory.metadata().unwrap().len(), 4096);
+        });
+    }
+
+    #[test]
+    fn m2_layered_restore_preserves_inherited_data_and_new_dirty_history() {
+        use crate::snapshot::capture::MemoryLayer;
+        with_loaded_counter(|vm, base| {
+            let ram = vm.address_space.vm_memory().unwrap();
+            ram.write_slice(&[0x4c; 4096], GuestAddress(0x7000))
+                .unwrap();
+            ram.write_slice(&[0; 4096], GuestAddress(0x6000)).unwrap();
+            let state = TempFile::new().unwrap();
+            let data = TempFile::new().unwrap();
+            let mut delta = files(&state, &data);
+            delta.memory_mode = MemorySnapshotMode::Delta;
+            vm.export_held_snapshot(1, deadline(), &delta).unwrap();
+            let mut state_reader = delta.state.try_clone().unwrap();
+            state_reader.seek(SeekFrom::Start(0)).unwrap();
+            let saved: MicrovmState = serde_json::from_reader(state_reader).unwrap();
+            let mut input = delta.clone();
+            input.memory = base.memory.clone();
+            input.memory_mode = MemorySnapshotMode::Layered;
+            input.memory_layers.push(MemoryLayer {
+                file: delta.memory.clone(),
+                delta: saved.memory_delta.clone().unwrap(),
+            });
+            let mut invalid = input.clone();
+            invalid.memory_layers.clear();
+            assert!(vm.read_held_snapshot(&invalid).is_err());
+            invalid = input.clone();
+            invalid.memory_layers[0].delta.zero_ranges.clear();
+            assert!(vm.read_held_snapshot(&invalid).is_err());
+            invalid = input.clone();
+            invalid.memory_layers = vec![input.memory_layers[0].clone(); 8];
+            assert!(vm.read_held_snapshot(&invalid).is_err());
+            let mut complete_with_layers = base.clone();
+            complete_with_layers.memory_layers = input.memory_layers.clone();
+            assert!(vm.read_held_snapshot(&complete_with_layers).is_err());
+
+            let epoll = EpollManager::default();
+            let vmm = Arc::new(Mutex::new(crate::vmm::tests::create_vmm_instance(
+                epoll.clone(),
+            )));
+            let mut events = EventManager::new(&vmm, epoll).unwrap();
+            let mut vmm = vmm.lock().unwrap();
+            let target = vmm.get_vm_mut().unwrap();
+            let _real = RealVcpuExecution::new(target.vm_fd.clone());
+            target.set_vm_config(vm.vm_config.clone());
+            target
+                .load_snapshot_held(&mut events, Default::default(), &input, 1, deadline())
+                .unwrap();
+            assert!(target.validate_state_output(&delta.memory).is_err());
+            let memory = target.address_space.vm_memory().unwrap();
+            assert_eq!(memory.read_obj::<u8>(GuestAddress(0x6000)).unwrap(), 0);
+            assert_eq!(memory.read_obj::<u8>(GuestAddress(0x7000)).unwrap(), 0x4c);
+            memory
+                .write_slice(&[0x37; 4096], GuestAddress(0x9000))
+                .unwrap();
+            let next_state = TempFile::new().unwrap();
+            let next_data = TempFile::new().unwrap();
+            let mut next = files(&next_state, &next_data);
+            next.memory_mode = MemorySnapshotMode::Delta;
+            target.export_held_snapshot(1, deadline(), &next).unwrap();
+            let mut reader = next.state.try_clone().unwrap();
+            reader.seek(SeekFrom::Start(0)).unwrap();
+            let saved: MicrovmState = serde_json::from_reader(reader).unwrap();
+            let change = saved.memory_delta.unwrap();
+            assert_eq!(
+                change.data_bytes, 4096,
+                "inherited pages became new dirty data"
+            );
+            assert_eq!(change.data_ranges[0].image_offset, 0x9000);
+            assert!(change.zero_ranges.is_empty());
+
+            next.memory_mode = MemorySnapshotMode::Complete;
+            target.export_held_snapshot(1, deadline(), &next).unwrap();
+            let mut page = [0; 4096];
+            next.memory.read_exact_at(&mut page, 0x7000).unwrap();
+            assert_eq!(
+                page, [0x4c; 4096],
+                "full rebase lost inherited DATA over a base hole"
+            );
+            next.memory.read_exact_at(&mut page, 0x6000).unwrap();
+            assert_eq!(page, [0; 4096]);
+            base.memory.read_exact_at(&mut page, 0x6000).unwrap();
+            assert_eq!(page, [0x7d; 4096]);
+            delta.memory.read_exact_at(&mut page, 0).unwrap();
+            assert_eq!(page, [0x4c; 4096]);
+            #[cfg(feature = "virtio-balloon")]
+            {
+                target
+                    .address_space
+                    .memory_reclaimer()
+                    .unwrap()
+                    .reclaim_private_range(0x7000, 4096)
+                    .unwrap();
+                memory
+                    .write_slice(&[0x62; 4096], GuestAddress(0x7000))
+                    .unwrap();
+                next.memory_mode = MemorySnapshotMode::Delta;
+                target.export_held_snapshot(1, deadline(), &next).unwrap();
+                assert_eq!(next.memory.metadata().unwrap().len(), 8192);
+                next.memory.read_exact_at(&mut page, 0).unwrap();
+                assert_eq!(page, [0x62; 4096]);
+            }
+            target.vcpu_manager().unwrap().exit_all_vcpus().unwrap();
         });
     }
 

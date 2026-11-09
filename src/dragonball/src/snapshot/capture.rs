@@ -52,8 +52,17 @@ pub enum MemorySnapshotMode {
     Complete,
     /// Compact changes relative to the activation's immutable restored base.
     Delta,
-    /// A caller-validated delta chain already materialized into complete RAM.
-    Materialized,
+    /// An immutable full base and ordered deltas applied to private guest RAM.
+    Layered,
+}
+
+/// One immutable DATA file and its checked overrides of the preceding memory.
+#[derive(Clone, Debug)]
+pub struct MemoryLayer {
+    /// Descriptor retained across asynchronous restore.
+    pub file: Arc<File>,
+    /// Packed DATA and ZERO ranges; never guest physical addresses.
+    pub delta: super::memory::MemoryDelta,
 }
 
 /// Open files remain owned across asynchronous VMM requests. No pathname is reopened.
@@ -65,6 +74,8 @@ pub struct SnapshotFiles {
     pub memory: Arc<File>,
     /// Explicit memory export/restore contract, independent of file names.
     pub memory_mode: MemorySnapshotMode,
+    /// Ordered overrides of `memory`, used only for layered restore.
+    pub memory_layers: Vec<MemoryLayer>,
     /// Checked replacements for explicitly reserved slots; never serialized into VM state.
     pub block_bindings: Vec<crate::device_manager::blk_dev_mgr::RestoreBlockBinding>,
     /// Authenticated, read-only PMEM replacements; never serialized into VM state.
@@ -83,6 +94,7 @@ impl SnapshotFiles {
             state: Arc::new(state),
             memory: Arc::new(memory),
             memory_mode: MemorySnapshotMode::Complete,
+            memory_layers: Vec::new(),
             block_bindings: Vec::new(),
             #[cfg(feature = "virtio-pmem")]
             pmem_bindings: Vec::new(),
@@ -101,6 +113,12 @@ impl PartialEq for SnapshotFiles {
         Arc::ptr_eq(&self.state, &other.state)
             && Arc::ptr_eq(&self.memory, &other.memory)
             && self.memory_mode == other.memory_mode
+            && self.memory_layers.len() == other.memory_layers.len()
+            && self
+                .memory_layers
+                .iter()
+                .zip(&other.memory_layers)
+                .all(|(a, b)| Arc::ptr_eq(&a.file, &b.file) && a.delta == b.delta)
             && self.block_bindings == other.block_bindings
     }
 }

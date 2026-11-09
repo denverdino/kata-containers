@@ -195,18 +195,8 @@ impl PrivateMemoryReclaimer {
             // Keep its HVA (and KVM slot) fixed. MAP_FIXED replaces only these pages;
             // the region still unmaps the entire owned span when its last Arc drops.
             // KVM's MMU notifier invalidates translations to the previous pages.
-            let mapping = unsafe {
-                libc::mmap(
-                    host.cast(),
-                    (stop - start) as usize,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                    -1,
-                    0,
-                )
-            };
-            if mapping == libc::MAP_FAILED {
-                return Err(std::io::Error::last_os_error());
+            unsafe {
+                replace_private_zero(host, (stop - start) as usize)?;
             }
             self.record_reported_zero(&mut reported, start, stop);
             // Record successful segments even if a later mmap fails. These ranges
@@ -243,6 +233,30 @@ impl PrivateMemoryReclaimer {
             image_offset += length;
         }
     }
+}
+
+// Caller retains the mapping owner and validates a complete aligned page range.
+// The unchanged HVA keeps existing KVM slots valid; anonymous pages cannot reveal
+// the file ancestor after a ZERO override or balloon report.
+#[cfg(any(
+    feature = "virtio-balloon",
+    all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net")
+))]
+unsafe fn replace_private_zero(host: *mut u8, length: usize) -> std::io::Result<()> {
+    let mapping = unsafe {
+        libc::mmap(
+            host.cast(),
+            length,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    if mapping == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 // Maximum number of working threads for memory pre-allocation.
@@ -618,6 +632,8 @@ pub struct AddressSpaceMgr {
     memory_reclaimer: Option<Arc<PrivateMemoryReclaimer>>,
     dirty_logging: bool,
     memory_file_offsets_valid: bool,
+    // Private writes inherited from loaded layers, excluded from new dirty history.
+    restore_overrides: Vec<crate::memory_tracking::MemoryRange>,
     address_space: Option<AddressSpace>,
     vm_as: Option<GuestAddressSpaceImpl>,
     base_to_slot: Arc<Mutex<HashMap<u64, u32>>>,
@@ -640,6 +656,181 @@ impl AddressSpaceMgr {
     /// Get the guest memory.
     pub fn vm_memory(&self) -> Option<<GuestAddressSpaceImpl as GuestAddressSpace>::T> {
         self.get_vm_as().map(|m| m.memory())
+    }
+
+    /// Apply admitted layers to fresh private RAM before devices or vCPUs start.
+    #[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]
+    pub(crate) fn apply_memory_layers(
+        &mut self,
+        state: &GuestMemoryState,
+        layers: &[crate::snapshot::capture::MemoryLayer],
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        use crate::memory_tracking::MemoryRange;
+        use crate::snapshot::capture::check_deadline;
+        use std::ops::Deref;
+        use std::os::unix::fs::FileExt;
+        if layers.is_empty() {
+            return Ok(());
+        }
+        check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
+        let memory = self
+            .vm_memory()
+            .ok_or(AddressManagerError::GuestMemoryNotInitialized)?;
+        let mut length = 0u64;
+        if memory.num_regions() != state.regions.len()
+            || !self.restore_overrides.is_empty()
+            || unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096
+        {
+            return Err(AddressManagerError::InvalidOperation);
+        }
+        for (region, saved) in memory.iter().zip(&state.regions) {
+            if saved.file_offset != length
+                || saved.size != region.len()
+                || saved.guest_addr != region.start_addr().raw_value()
+                || region.flags() & libc::MAP_PRIVATE == 0
+            {
+                return Err(AddressManagerError::InvalidOperation);
+            }
+            length = length
+                .checked_add(saved.size)
+                .ok_or(AddressManagerError::InvalidOperation)?;
+        }
+        // Validate every layer before changing the private destination.
+        for layer in layers {
+            check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
+            layer
+                .delta
+                .validate(
+                    length,
+                    layer
+                        .file
+                        .metadata()
+                        .map_err(AddressManagerError::SnapshotFile)?
+                        .len(),
+                )
+                .map_err(AddressManagerError::SnapshotFile)?;
+        }
+        let mut overrides: Vec<MemoryRange> = Vec::new();
+        let mut buffer = vec![0u8; 1024 * 1024];
+        // Each remap may split a file VMA twice. Bound fragmentation across
+        // the whole chain; remaining ZERO ranges use bounded private writes.
+        let mut zero_remaps = 1024usize;
+        for layer in layers {
+            let data = layer
+                .delta
+                .data_ranges
+                .iter()
+                .map(|r| (r.image_offset, r.length, Some(r.file_offset)));
+            let zero = layer
+                .delta
+                .zero_ranges
+                .iter()
+                .map(|r| (r.image_offset, r.length, None));
+            for (start, size, source) in data.chain(zero) {
+                if source.is_some() {
+                    overrides.push(MemoryRange {
+                        image_offset: start,
+                        length: size,
+                    });
+                }
+                let mut copied = 0;
+                while copied < size {
+                    check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
+                    let offset = start + copied;
+                    let region = state
+                        .regions
+                        .iter()
+                        .find(|r| r.file_offset <= offset && offset < r.file_offset + r.size)
+                        .ok_or(AddressManagerError::InvalidOperation)?;
+                    let mut count =
+                        (size - copied).min(region.file_offset + region.size - offset) as usize;
+                    let guest = region.guest_addr + offset - region.file_offset;
+                    if let Some(source) = source {
+                        count = count.min(buffer.len());
+                        layer
+                            .file
+                            .read_exact_at(&mut buffer[..count], source + copied)
+                            .map_err(AddressManagerError::SnapshotFile)?;
+                        memory
+                            .write_slice(&buffer[..count], GuestAddress(guest))
+                            .map_err(|e| AddressManagerError::AccessGuestMemory(guest, e))?;
+                    } else if zero_remaps == 0 {
+                        count = count.min(buffer.len());
+                        buffer[..count].fill(0);
+                        memory
+                            .write_slice(&buffer[..count], GuestAddress(guest))
+                            .map_err(|e| AddressManagerError::AccessGuestMemory(guest, e))?;
+                    } else {
+                        zero_remaps -= 1;
+                        let host = memory
+                            .get_host_address(GuestAddress(guest))
+                            .map_err(|e| AddressManagerError::AccessGuestMemory(guest, e))?;
+                        // SAFETY: validated private RAM owns this whole page-aligned
+                        // segment. No device or vCPU writer has started.
+                        unsafe { replace_private_zero(host, count) }
+                            .map_err(AddressManagerError::SnapshotFile)?;
+                    }
+                    copied += count as u64;
+                }
+            }
+            // Only DATA still inherited after this layer needs to extend full
+            // export's base extents. ZERO over an existing hole stays sparse.
+            overrides.sort_unstable_by_key(|r| r.image_offset);
+            let mut merged: Vec<MemoryRange> = Vec::new();
+            for range in overrides.drain(..) {
+                if let Some(last) = merged.last_mut() {
+                    let end = last.image_offset + last.length;
+                    if range.image_offset <= end {
+                        last.length =
+                            end.max(range.image_offset + range.length) - last.image_offset;
+                        continue;
+                    }
+                }
+                merged.push(range);
+            }
+            let mut zeros = layer.delta.zero_ranges.iter().peekable();
+            for range in merged {
+                check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
+                let mut start = range.image_offset;
+                let end = start + range.length;
+                while let Some(zero) = zeros.peek() {
+                    let stop = zero.image_offset + zero.length;
+                    if stop <= start {
+                        zeros.next();
+                        continue;
+                    }
+                    if zero.image_offset >= end {
+                        break;
+                    }
+                    if zero.image_offset > start {
+                        overrides.push(MemoryRange {
+                            image_offset: start,
+                            length: zero.image_offset - start,
+                        });
+                    }
+                    start = stop.min(end);
+                    if stop > end {
+                        break;
+                    }
+                    zeros.next();
+                }
+                if start < end {
+                    overrides.push(MemoryRange {
+                        image_offset: start,
+                        length: end - start,
+                    });
+                }
+            }
+        }
+        check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
+        self.restore_overrides = overrides;
+        // Layer writes establish the activation's base. Devices have not started,
+        // so clearing these software marks cannot lose a runtime write.
+        for region in memory.iter() {
+            region.deref().bitmap().reset();
+        }
+        Ok(())
     }
 
     /// Create the address space for a virtual machine.
@@ -1395,7 +1586,7 @@ impl AddressSpaceMgr {
             };
             if region.flags() & libc::MAP_PRIVATE != 0 {
                 // The ancestor cannot describe private CPU or device writes.
-                for changed in &map.changed_ranges {
+                for changed in map.changed_ranges.iter().chain(&self.restore_overrides) {
                     let start = changed.image_offset.max(image_offset);
                     let end = (changed.image_offset + changed.length).min(image_offset + size);
                     if start < end {
@@ -1906,6 +2097,7 @@ impl Default for AddressSpaceMgr {
             memory_reclaimer: None,
             dirty_logging: false,
             memory_file_offsets_valid: true,
+            restore_overrides: Vec::new(),
             address_space: None,
             vm_as: None,
             base_to_slot: Arc::new(Mutex::new(HashMap::new())),
@@ -1983,6 +2175,293 @@ mod tests {
         file.read_exact_at(&mut lower, 0).unwrap();
         assert_eq!(&lower[..4096], &[0x51; 4096]);
         assert!(lower[4096..].iter().all(|byte| *byte == 0));
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]
+    #[test]
+    fn m2_layered_memory_zero_is_lazy_and_sources_are_immutable() {
+        use crate::memory_tracking::MemoryRange;
+        use crate::snapshot::{
+            capture::MemoryLayer,
+            memory::{MemoryDataRange, MemoryDelta},
+        };
+        use std::os::unix::fs::FileExt;
+        use std::time::{Duration, Instant};
+        let backing = TempFile::new().unwrap();
+        backing
+            .as_file()
+            .write_all_at(&vec![0x51; 1 << 20], 0)
+            .unwrap();
+        let file = File::open(backing.as_path()).unwrap();
+        let state = GuestMemoryState {
+            regions: vec![GuestMemoryRegionState {
+                guest_addr: GUEST_MEM_START,
+                size: 1 << 20,
+                file_offset: 0,
+            }],
+        };
+        let mut manager = AddressSpaceMgrBuilder::new("shmem", "")
+            .unwrap()
+            .build_from_snapshot(
+                &ResourceManager::new(None),
+                &[NumaRegionInfo {
+                    size: 1,
+                    host_numa_node_id: None,
+                    guest_numa_node_id: Some(0),
+                    vcpu_ids: vec![0],
+                }],
+                &state,
+                &file,
+            )
+            .unwrap();
+        let data = TempFile::new().unwrap();
+        data.as_file().write_all_at(&[0x62; 4096], 0).unwrap();
+        let data = Arc::new(File::open(data.as_path()).unwrap());
+        let first = MemoryLayer {
+            file: data.clone(),
+            delta: MemoryDelta {
+                data_bytes: 4096,
+                data_ranges: vec![MemoryDataRange {
+                    image_offset: 0,
+                    file_offset: 0,
+                    length: 4096,
+                }],
+                zero_ranges: vec![MemoryRange {
+                    image_offset: 4096,
+                    length: (1 << 20) - 4096,
+                }],
+            },
+        };
+        let second = MemoryLayer {
+            file: data.clone(),
+            delta: MemoryDelta {
+                data_bytes: 4096,
+                data_ranges: vec![MemoryDataRange {
+                    image_offset: 4096,
+                    file_offset: 0,
+                    length: 4096,
+                }],
+                zero_ranges: vec![MemoryRange {
+                    image_offset: 0,
+                    length: 4096,
+                }],
+            },
+        };
+        let mut invalid = second.clone();
+        invalid.delta.zero_ranges[0].image_offset = 4096;
+        let limit = || Instant::now() + Duration::from_secs(5);
+        assert!(manager
+            .apply_memory_layers(&state, &[first.clone(), invalid], limit())
+            .is_err());
+        let memory = manager.vm_memory().unwrap();
+        assert_eq!(
+            memory
+                .read_obj::<u8>(GuestAddress(GUEST_MEM_START))
+                .unwrap(),
+            0x51
+        );
+        assert!(manager
+            .apply_memory_layers(&state, &[first.clone()], Instant::now())
+            .is_err());
+        manager
+            .apply_memory_layers(&state, &[first, second], limit())
+            .unwrap();
+        let host = memory
+            .get_host_address(GuestAddress(GUEST_MEM_START))
+            .unwrap();
+        let mut resident = [0u8; 256];
+        assert_eq!(
+            unsafe { libc::mincore(host.cast(), 1 << 20, resident.as_mut_ptr()) },
+            0
+        );
+        assert_eq!(
+            resident.iter().filter(|v| **v & 1 != 0).count(),
+            1,
+            "ZERO layers must not allocate private pages eagerly"
+        );
+        assert_eq!(
+            memory
+                .read_obj::<u8>(GuestAddress(GUEST_MEM_START))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            memory
+                .read_obj::<u8>(GuestAddress(GUEST_MEM_START + 4096))
+                .unwrap(),
+            0x62
+        );
+        assert_eq!(
+            memory
+                .read_obj::<u8>(GuestAddress(GUEST_MEM_START + 8192))
+                .unwrap(),
+            0
+        );
+        assert!(memory.iter().all(|r| (0..r.len())
+            .step_by(4096)
+            .all(|p| !r.bitmap().dirty_at(p as usize))));
+        let mut page = [0; 4096];
+        file.read_exact_at(&mut page, 0).unwrap();
+        assert_eq!(page, [0x51; 4096]);
+        data.read_exact_at(&mut page, 0).unwrap();
+        assert_eq!(page, [0x62; 4096]);
+        assert_eq!(
+            manager.restore_overrides,
+            vec![MemoryRange {
+                image_offset: 4096,
+                length: 4096
+            }]
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]
+    #[test]
+    fn m2_layered_memory_splits_packed_ranges_at_guest_holes() {
+        use crate::snapshot::{
+            capture::MemoryLayer,
+            memory::{MemoryDataRange, MemoryDelta},
+        };
+        use std::os::unix::fs::FileExt;
+        use std::time::{Duration, Instant};
+        let memory =
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 4096), (GuestAddress(0x10000), 4096)])
+                .unwrap();
+        let mut manager = AddressSpaceMgr::default();
+        #[cfg(feature = "atomic-guest-memory")]
+        {
+            manager.vm_as = Some(GuestMemoryAtomic::new(memory));
+        }
+        #[cfg(not(feature = "atomic-guest-memory"))]
+        {
+            manager.vm_as = Some(Arc::new(memory));
+        }
+        let state = GuestMemoryState {
+            regions: vec![
+                GuestMemoryRegionState {
+                    guest_addr: 0,
+                    size: 4096,
+                    file_offset: 0,
+                },
+                GuestMemoryRegionState {
+                    guest_addr: 0x10000,
+                    size: 4096,
+                    file_offset: 4096,
+                },
+            ],
+        };
+        let data = TempFile::new().unwrap();
+        data.as_file().write_all_at(&[0x27; 8192], 0).unwrap();
+        let layer = MemoryLayer {
+            file: Arc::new(File::open(data.as_path()).unwrap()),
+            delta: MemoryDelta {
+                data_bytes: 8192,
+                data_ranges: vec![MemoryDataRange {
+                    image_offset: 0,
+                    file_offset: 0,
+                    length: 8192,
+                }],
+                zero_ranges: vec![],
+            },
+        };
+        manager
+            .apply_memory_layers(&state, &[layer], Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        let memory = manager.vm_memory().unwrap();
+        assert_eq!(memory.read_obj::<u8>(GuestAddress(0x10000)).unwrap(), 0x27);
+        assert_eq!(memory.read_obj::<u8>(GuestAddress(4095)).unwrap(), 0x27);
+        assert!(!memory.address_in_range(GuestAddress(4096)));
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]
+    #[test]
+    fn m2_layered_fragmented_zero_bounds_mapping_count() {
+        use crate::memory_tracking::MemoryRange;
+        use crate::snapshot::{capture::MemoryLayer, memory::MemoryDelta};
+        use std::os::unix::fs::FileExt;
+        use std::time::{Duration, Instant};
+        let backing = TempFile::new().unwrap();
+        backing
+            .as_file()
+            .write_all_at(&vec![0x51; 16 << 20], 0)
+            .unwrap();
+        let file = File::open(backing.as_path()).unwrap();
+        let state = GuestMemoryState {
+            regions: vec![GuestMemoryRegionState {
+                guest_addr: GUEST_MEM_START,
+                size: 16 << 20,
+                file_offset: 0,
+            }],
+        };
+        let mut manager = AddressSpaceMgrBuilder::new("shmem", "")
+            .unwrap()
+            .build_from_snapshot(
+                &ResourceManager::new(None),
+                &[NumaRegionInfo {
+                    size: 16,
+                    host_numa_node_id: None,
+                    guest_numa_node_id: Some(0),
+                    vcpu_ids: vec![0],
+                }],
+                &state,
+                &file,
+            )
+            .unwrap();
+        let data = TempFile::new().unwrap();
+        let layer = MemoryLayer {
+            file: Arc::new(File::open(data.as_path()).unwrap()),
+            delta: MemoryDelta {
+                data_bytes: 0,
+                data_ranges: vec![],
+                zero_ranges: (0..2048)
+                    .map(|i| MemoryRange {
+                        image_offset: i * 8192,
+                        length: 4096,
+                    })
+                    .collect(),
+            },
+        };
+        let memory = manager.vm_memory().unwrap();
+        let host = memory
+            .get_host_address(GuestAddress(GUEST_MEM_START))
+            .unwrap() as usize;
+        let mappings = || {
+            std::fs::read_to_string("/proc/self/maps")
+                .unwrap()
+                .lines()
+                .filter(|line| {
+                    let (start, rest) = line.split_once('-').unwrap();
+                    let end = rest.split_whitespace().next().unwrap();
+                    let start = usize::from_str_radix(start, 16).unwrap();
+                    let end = usize::from_str_radix(end, 16).unwrap();
+                    start < host + (16 << 20) && end > host
+                })
+                .count()
+        };
+        manager
+            .apply_memory_layers(&state, &[layer], Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            mappings() <= 2049,
+            "ZERO restore must bound VMA fragmentation"
+        );
+        for i in 0..2048 {
+            assert_eq!(
+                memory
+                    .read_obj::<u8>(GuestAddress(GUEST_MEM_START + i * 8192))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                memory
+                    .read_obj::<u8>(GuestAddress(GUEST_MEM_START + i * 8192 + 4096))
+                    .unwrap(),
+                0x51
+            );
+        }
+        assert!(manager.restore_overrides.is_empty());
+        let mut page = [0; 4096];
+        file.read_exact_at(&mut page, 0).unwrap();
+        assert_eq!(page, [0x51; 4096]);
     }
 
     #[cfg(feature = "virtio-balloon")]

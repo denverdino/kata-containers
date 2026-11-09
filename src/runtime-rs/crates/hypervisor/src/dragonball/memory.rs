@@ -49,7 +49,6 @@ struct Index {
 
 #[derive(Debug)]
 pub(super) struct MemoryParent {
-    directory: Arc<File>,
     index: Index,
     files: Vec<Arc<File>>,
 }
@@ -156,66 +155,28 @@ impl MemoryParent {
             index.layers.last().unwrap().delta == state.memory_delta,
             "latest memory delta differs from native state"
         );
-        Ok(Self {
-            directory,
-            index,
-            files,
-        })
+        Ok(Self { index, files })
     }
 
-    pub(super) fn materialize(&self, deadline: Instant) -> Result<File> {
-        let started = Instant::now();
-        check_deadline(deadline)?;
-        // No named file is added to the admitted input directory. The VMM owns
-        // the resulting descriptor and cannot modify any ancestor mapping.
-        let fd = unsafe {
-            libc::openat(
-                self.directory.as_raw_fd(),
-                b".\0".as_ptr().cast(),
-                libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
-                0o600,
-            )
+    pub(super) fn restore_files(&self, files: &mut dragonball::snapshot::capture::SnapshotFiles) {
+        use dragonball::snapshot::capture::{MemoryLayer, MemorySnapshotMode};
+        files.memory = self.files[0].clone();
+        files.memory_layers = self
+            .index
+            .layers
+            .iter()
+            .zip(&self.files)
+            .skip(1)
+            .map(|(layer, file)| MemoryLayer {
+                file: file.clone(),
+                delta: layer.delta.clone().unwrap(),
+            })
+            .collect();
+        files.memory_mode = if files.memory_layers.is_empty() {
+            MemorySnapshotMode::Complete
+        } else {
+            MemorySnapshotMode::Layered
         };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error()).context("create private sparse RAM view");
-        }
-        let output = unsafe { File::from_raw_fd(fd) };
-        let base = &self.files[0];
-        let length = bytes(&self.index.layout)?;
-        let copy_started = Instant::now();
-        let copy = sparse_copy(base, &output, length, deadline)?;
-        info!(sl!(), "memory restore phase";
-            "phase" => "base-copy", "duration_us" => copy_started.elapsed().as_micros() as u64,
-            "logical_bytes" => length, "source_allocated_bytes" => base.metadata()?.blocks() * 512,
-            "output_allocated_bytes" => output.metadata()?.blocks() * 512,
-            "method" => copy.method(), "kernel_bytes" => copy.kernel_bytes,
-            "userspace_read_bytes" => copy.read_bytes, "userspace_write_bytes" => copy.write_bytes);
-        let apply_started = Instant::now();
-        let mut data_bytes = 0;
-        let mut zero_bytes = 0;
-        for (layer, file) in self.index.layers.iter().zip(&self.files).skip(1) {
-            let delta = layer.delta.as_ref().unwrap();
-            delta.apply(file, &output, deadline)?;
-            data_bytes += delta.data_bytes;
-            zero_bytes += delta
-                .zero_ranges
-                .iter()
-                .map(|range| range.length)
-                .sum::<u64>();
-        }
-        info!(sl!(), "memory restore phase";
-            "phase" => "apply", "duration_us" => apply_started.elapsed().as_micros() as u64,
-            "layers" => (self.index.layers.len() - 1) as u64,
-            "data_bytes" => data_bytes, "zero_bytes" => zero_bytes);
-        check_deadline(deadline)?;
-        // Reopen read-only so the asynchronous VMM has no writable source handle.
-        output.set_permissions(std::fs::Permissions::from_mode(0o400))?;
-        let readonly = File::open(format!("/proc/self/fd/{}", output.as_raw_fd()))?;
-        info!(sl!(), "memory restore phase";
-            "phase" => "materialize", "duration_us" => started.elapsed().as_micros() as u64,
-            "output_allocated_bytes" => output.metadata()?.blocks() * 512,
-            "logical_bytes" => length, "layers" => self.index.layers.len() as u64);
-        Ok(readonly)
     }
 }
 
@@ -368,18 +329,6 @@ struct CopyReport {
     kernel_bytes: u64,
     read_bytes: u64,
     write_bytes: u64,
-}
-
-impl CopyReport {
-    fn method(&self) -> &'static str {
-        match (self.reflink, self.kernel_bytes > 0, self.read_bytes > 0) {
-            (true, _, _) => "reflink",
-            (_, true, false) => "copy_file_range",
-            (_, true, true) => "mixed",
-            (_, false, true) => "userspace_sparse",
-            _ => "holes",
-        }
-    }
 }
 
 enum Extent {
@@ -820,14 +769,30 @@ mod tests {
         fs::remove_dir_all(base_path).unwrap();
         assert!(MemoryParent::load(directory.clone(), &state, 8192).is_err());
         let parent = MemoryParent::load(directory.clone(), &state, 16384).unwrap();
-        let view = parent.materialize(limit()).unwrap();
+        let mut files = dragonball::snapshot::capture::SnapshotFiles::new(
+            tempfile::tempfile().unwrap(),
+            tempfile::tempfile().unwrap(),
+        );
+        parent.restore_files(&mut files);
+        assert_eq!(
+            files.memory_mode,
+            dragonball::snapshot::capture::MemorySnapshotMode::Layered
+        );
+        assert_eq!(
+            files.memory.metadata().unwrap().ino(),
+            base.metadata().unwrap().ino()
+        );
+        assert_eq!(files.memory_layers.len(), 1);
+        assert_eq!(
+            Some(&files.memory_layers[0].delta),
+            state.memory_delta.as_ref()
+        );
         let mut page = [0; 4096];
-        view.read_exact_at(&mut page, 0).unwrap();
-        assert_eq!(page, [0; 4096]);
-        view.read_exact_at(&mut page, 4096).unwrap();
+        files.memory_layers[0]
+            .file
+            .read_exact_at(&mut page, 0)
+            .unwrap();
         assert_eq!(page, [0x4c; 4096]);
-        view.read_exact_at(&mut page, 8192).unwrap();
-        assert_eq!(page, [0x7d; 4096]);
         base.read_exact_at(&mut page, 0).unwrap();
         assert_eq!(page, [0x7d; 4096]);
         assert_eq!(
