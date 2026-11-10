@@ -39,7 +39,8 @@ service AgentService {
 	rpc PauseContainer(PauseContainerRequest) returns (google.protobuf.Empty);
 	rpc ResumeContainer(ResumeContainerRequest) returns (google.protobuf.Empty);
 	rpc SyncFilesystem(SyncFilesystemRequest) returns (google.protobuf.Empty);
-	rpc VerifyContainerFrozen(VerifyContainerFrozenRequest) returns (google.protobuf.Empty);
+	rpc VerifySandboxFrozen(VerifySandboxFrozenRequest) returns (google.protobuf.Empty);
+	rpc SetSandboxFrozen(SetSandboxFrozenRequest) returns (google.protobuf.Empty);
 	rpc RemoveStaleVirtiofsShareMounts(RemoveStaleVirtiofsShareMountsRequest) returns (google.protobuf.Empty);
 	rpc GetDiagnosticData(GetDiagnosticDataRequest) returns (GetDiagnosticDataResponse);
 
@@ -179,7 +180,11 @@ message ResumeContainerRequest {
 
 // Flush the sandbox's shared virtiofs filesystem after workloads are frozen.
 message SyncFilesystemRequest {}
-message VerifyContainerFrozenRequest { string container_id = 1; }
+message VerifySandboxFrozenRequest { repeated string container_ids = 1; }
+message SetSandboxFrozenRequest {
+ repeated string container_ids = 1;
+ bool frozen = 2;
+}
 
 message CpuUsage {
 	uint64 total_usage = 1;

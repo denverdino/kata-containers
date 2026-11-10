@@ -319,20 +319,20 @@ impl VirtContainerManager {
                     .map_err(|_| {
                         Error::SandboxOperationDeadline("checking guest freezer capability".into())
                     })??;
-                    let (supported, filesystem_sync) = details
-                        .agent_details
-                        .map(|details| {
-                            (
-                                details.extra_features.iter().any(|feature| {
-                                    feature == agent::AGENT_FEATURE_FREEZER_COMPLETION
-                                }),
-                                details
-                                    .extra_features
-                                    .iter()
-                                    .any(|feature| feature == agent::AGENT_FEATURE_FILESYSTEM_SYNC),
-                            )
-                        })
-                        .unwrap_or_default();
+                    let (supported, filesystem_sync) =
+                        details
+                            .agent_details
+                            .map(|details| {
+                                (
+                                    details.extra_features.iter().any(|feature| {
+                                        feature == agent::AGENT_FEATURE_SANDBOX_FREEZER
+                                    }),
+                                    details.extra_features.iter().any(|feature| {
+                                        feature == agent::AGENT_FEATURE_FILESYSTEM_SYNC
+                                    }),
+                                )
+                            })
+                            .unwrap_or_default();
                     if !supported {
                         return Err(Error::SandboxOperationUnsupported(
                             "Agent does not confirm workload freezer completion".into(),
@@ -471,19 +471,30 @@ impl ContainerCheckpointRestore for VirtContainerManager {
                     .await?;
                 session.event_guards.insert(task.task_id.clone(), guard);
             }
-            if session.frozen.contains(&task.task_id) {
-                continue;
+        }
+        if session.frozen.is_empty() {
+            if let Err(error) = self
+                .agent
+                .freeze_sandbox(
+                    tasks.iter().map(|task| task.task_id.clone()).collect(),
+                    true,
+                    context.deadline,
+                )
+                .await
+            {
+                session.uncertain = session.tasks.clone();
+                return Err(sandbox_freezer_error(error));
             }
-            let container = containers
-                .get(&task.task_id)
-                .context("checkpoint task disappeared")?;
-            if let Err(error) = container.checkpoint_freeze(true, context.deadline).await {
-                // A lost pause reply can still take effect in the guest. Never
-                // race it with a thaw and report a running source.
-                session.uncertain.insert(task.task_id.clone());
-                return Err(error);
+            session.frozen = session.tasks.clone();
+            for task in tasks {
+                if let Err(error) = containers[&task.task_id]
+                    .record_checkpoint_freeze(true, context.deadline)
+                    .await
+                {
+                    session.uncertain = session.tasks.clone();
+                    return Err(error);
+                }
             }
-            session.frozen.insert(task.task_id.clone());
         }
         if context.operation.plan.fidelity != Fidelity::Memory {
             budget(context)?;
@@ -507,35 +518,54 @@ impl ContainerCheckpointRestore for VirtContainerManager {
             .map_err(|_| Error::SandboxOperationDeadline("reading task inventory".into()))?;
         let requested = task_inventory(tasks, containers.keys())?;
         session.check_owner(&context.operation.identity.operation_id, &requested)?;
-        for task in tasks {
-            budget(context)?;
-            let container = containers
-                .get(&task.task_id)
-                .context("checkpoint task disappeared")?;
-            if !session.frozen.contains(&task.task_id) {
-                container
-                    .checkpoint_profile(false, context.deadline)
-                    .await?;
-                continue;
+        let cold_restore = context.operation.identity.kind
+            == common::snapshot::operation::OperationKind::Restore
+            && context.operation.plan.fidelity != Fidelity::Memory;
+        if !session.frozen.is_empty() {
+            anyhow::ensure!(
+                session.frozen == session.tasks,
+                "Sandbox freezer inventory is incomplete"
+            );
+            // Cold tasks wait in exec.fifo under the frozen parent. Queue every
+            // Start before opening the barrier, so none can execute early.
+            if cold_restore {
+                for task in tasks {
+                    let process = common::types::ContainerProcess::new(&task.task_id, "")?;
+                    let started = tokio::time::timeout_at(
+                        context.deadline,
+                        containers[&task.task_id].start(self.containers.clone(), &process),
+                    )
+                    .await;
+                    if !matches!(&started, Ok(Ok(()))) {
+                        session.uncertain = session.tasks.clone();
+                        started??;
+                    }
+                }
             }
-            let resumed = if context.operation.identity.kind
-                == common::snapshot::operation::OperationKind::Restore
-                && context.operation.plan.fidelity != Fidelity::Memory
-            {
-                let process = common::types::ContainerProcess::new(&task.task_id, "")?;
-                tokio::time::timeout_at(
+            if let Err(error) = self
+                .agent
+                .freeze_sandbox(
+                    tasks.iter().map(|task| task.task_id.clone()).collect(),
+                    false,
                     context.deadline,
-                    container.start(self.containers.clone(), &process),
                 )
-                .await?
-            } else {
-                container.checkpoint_freeze(false, context.deadline).await
-            };
-            if let Err(error) = resumed {
-                session.uncertain.insert(task.task_id.clone());
-                return Err(error);
+                .await
+            {
+                session.uncertain = session.tasks.clone();
+                return Err(sandbox_freezer_error(error));
             }
-            session.frozen.remove(&task.task_id);
+            if !cold_restore {
+                for task in tasks {
+                    if let Err(error) = containers[&task.task_id]
+                        .record_checkpoint_freeze(false, context.deadline)
+                        .await
+                    {
+                        session.uncertain = session.tasks.clone();
+                        return Err(error);
+                    }
+                }
+            }
+            session.frozen.clear();
         }
         if context.operation.identity.kind != common::snapshot::operation::OperationKind::Restore {
             *session = CheckpointTasks::default();
@@ -591,8 +621,6 @@ impl ContainerCheckpointRestore for VirtContainerManager {
                 && containers.keys().all(|id| ids.contains(id)),
             "restore task inventory differs"
         );
-        session.operation_id = Some(context.operation.identity.operation_id.clone());
-        session.tasks = ids;
         for task in tasks {
             anyhow::ensure!(
                 restored.iter().any(|entry| entry.task_id == task.task_id
@@ -600,11 +628,33 @@ impl ContainerCheckpointRestore for VirtContainerManager {
                     && entry.rootfs_device_id.is_empty()),
                 "restored task binding differs"
             );
+        }
+        session.operation_id = Some(context.operation.identity.operation_id.clone());
+        session.tasks = ids;
+        for task in tasks {
+            let guard = containers[&task.task_id]
+                .checkpoint_event_guard(context.deadline)
+                .await?;
+            session.event_guards.insert(task.task_id.clone(), guard);
+        }
+        let inventory = tasks.iter().map(|task| task.task_id.clone()).collect();
+        let barrier = if context.operation.plan.fidelity == Fidelity::Memory {
+            self.agent
+                .verify_sandbox_frozen(inventory, context.deadline)
+                .await
+        } else {
+            self.agent
+                .freeze_sandbox(inventory, true, context.deadline)
+                .await
+        };
+        if let Err(error) = barrier {
+            session.uncertain = session.tasks.clone();
+            return Err(sandbox_freezer_error(error));
+        }
+        for task in tasks {
             let container = containers
                 .get_mut(&task.task_id)
                 .context("prepared task disappeared")?;
-            let guard = container.checkpoint_event_guard(context.deadline).await?;
-            session.event_guards.insert(task.task_id.clone(), guard);
             if context.operation.plan.fidelity == Fidelity::Memory {
                 container
                     .adopt_memory_task(pid, self.containers.clone(), context.deadline)
@@ -639,6 +689,18 @@ impl ContainerCheckpointRestore for VirtContainerManager {
         *session = CheckpointTasks::default();
         Ok(())
     }
+}
+
+fn sandbox_freezer_error(error: anyhow::Error) -> anyhow::Error {
+    use containerd_shim_protos::ttrpc::{Code, Error as RpcError};
+    if matches!(error.downcast_ref::<RpcError>(), Some(RpcError::RpcStatus(status)) if status.code() == Code::DEADLINE_EXCEEDED)
+    {
+        return anyhow::Error::new(Error::SandboxOperationDeadline(
+            "waiting for Sandbox freezer completion".into(),
+        ))
+        .context(error);
+    }
+    error.context("Sandbox freezer outcome")
 }
 
 #[cfg(test)]

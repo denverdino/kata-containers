@@ -6,7 +6,7 @@
 #![allow(clippy::redundant_field_names)]
 
 /// Pause/Resume responses confirm the kernel's actual workload freezer state.
-pub const AGENT_FEATURE_FREEZER_COMPLETION: &str = "sandbox-freezer-completion";
+pub const AGENT_FEATURE_SANDBOX_FREEZER: &str = "sandbox-workload-freezer";
 pub const AGENT_FEATURE_FILESYSTEM_SYNC: &str = "sandbox-filesystem-sync";
 
 pub mod agent;

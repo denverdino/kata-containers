@@ -634,11 +634,12 @@ impl VirtSandbox {
                 && !self.vmm_exit_confirmed.is_cancelled(),
             "prepared MEMORY VM has exited"
         );
-        for task in tasks {
-            self.agent
-                .verify_container_frozen(agent::ContainerID::new(&task.task_id), deadline)
-                .await?;
-        }
+        self.agent
+            .verify_sandbox_frozen(
+                tasks.iter().map(|task| task.task_id.clone()).collect(),
+                deadline,
+            )
+            .await?;
         Ok(())
     }
 

@@ -114,15 +114,16 @@ impl ContainerInner {
         self.rootfs[0].get_device_id().await
     }
 
-    pub(super) async fn checkpoint_freeze(
+    pub(super) async fn record_checkpoint_freeze(
         &mut self,
         frozen: bool,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
         if tokio::time::Instant::now() >= deadline {
-            return Err(
-                Error::SandboxOperationDeadline("before Agent freezer request".into()).into(),
-            );
+            return Err(Error::SandboxOperationDeadline(
+                "before recording Sandbox freezer state".into(),
+            )
+            .into());
         }
         let status = self.init_process.get_status().await;
         let (expected, target) = if frozen {
@@ -140,21 +141,6 @@ impl ContainerInner {
             ))
             .into());
         }
-        self.agent
-            .freeze_container(
-                ContainerID::new(self.container_id())?.into(),
-                frozen,
-                deadline,
-            )
-            .await
-            .map_err(|error| {
-                use containerd_shim_protos::ttrpc::{Code, Error as RpcError};
-                if matches!(error.downcast_ref::<RpcError>(), Some(RpcError::RpcStatus(status)) if status.code() == Code::DEADLINE_EXCEEDED) {
-                    return anyhow::Error::new(Error::SandboxOperationDeadline("waiting for guest freezer completion".into())).context(error);
-                }
-                error
-            })
-            .context("checkpoint task freezer outcome")?;
         self.set_state(target).await;
         Ok(())
     }
@@ -532,8 +518,6 @@ mod tests {
     struct FakeAgent {
         removed: AtomicUsize,
         remove_failures: usize,
-        freezer_calls: tokio::sync::Mutex<Vec<(String, bool)>>,
-        freezer_failure: Option<usize>,
     }
 
     #[async_trait]
@@ -567,9 +551,9 @@ mod tests {
 
     #[async_trait]
     impl Agent for FakeAgent {
-        async fn verify_container_frozen(
+        async fn verify_sandbox_frozen(
             &self,
-            _: agent::ContainerID,
+            _: Vec<String>,
             _: tokio::time::Instant,
         ) -> Result<agent::Empty> {
             anyhow::bail!("frozen-state query is not installed in this task fixture")
@@ -577,23 +561,13 @@ mod tests {
         async fn sync_filesystem(&self, _: tokio::time::Instant) -> Result<agent::Empty> {
             anyhow::bail!("filesystem writeback is not installed in this task fixture")
         }
-        async fn freeze_container(
+        async fn freeze_sandbox(
             &self,
-            req: agent::ContainerID,
-            frozen: bool,
+            _: Vec<String>,
+            _: bool,
             _: tokio::time::Instant,
         ) -> Result<agent::Empty> {
-            let mut calls = self.freezer_calls.lock().await;
-            calls.push((req.container_id, frozen));
-            if self.freezer_failure == Some(calls.len()) {
-                use containerd_shim_protos::ttrpc;
-                return Err(ttrpc::Error::RpcStatus(ttrpc::get_status(
-                    ttrpc::Code::DEADLINE_EXCEEDED,
-                    "lost Agent freezer reply",
-                ))
-                .into());
-            }
-            Ok(agent::Empty::new())
+            anyhow::bail!("Sandbox freezer must be owned by the container manager")
         }
 
         async fn remove_container(&self, _: agent::RemoveContainerRequest) -> Result<agent::Empty> {
@@ -847,62 +821,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn checkpoint_freezer_tracks_only_confirmed_agent_effects() {
+    async fn record_checkpoint_freezer_only_updates_host_state() {
         let agent = Arc::new(FakeAgent::default());
         let (mut inner, _) = new_container(agent.clone()).await;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        inner.checkpoint_freeze(true, deadline).await.unwrap();
+        inner
+            .record_checkpoint_freeze(true, deadline)
+            .await
+            .unwrap();
         assert_eq!(inner.init_process.get_status().await, ProcessStatus::Paused);
-        inner.checkpoint_freeze(true, deadline).await.unwrap();
-        inner.checkpoint_freeze(false, deadline).await.unwrap();
-        inner.checkpoint_freeze(false, deadline).await.unwrap();
+        inner
+            .record_checkpoint_freeze(true, deadline)
+            .await
+            .unwrap();
+        inner
+            .record_checkpoint_freeze(false, deadline)
+            .await
+            .unwrap();
+        inner
+            .record_checkpoint_freeze(false, deadline)
+            .await
+            .unwrap();
         assert_eq!(
             inner.init_process.get_status().await,
             ProcessStatus::Running
         );
-        assert_eq!(
-            *agent.freezer_calls.lock().await,
-            vec![(CID.into(), true), (CID.into(), false)]
-        );
     }
 
     #[tokio::test]
-    async fn checkpoint_freezer_lost_reply_preserves_last_confirmed_state() {
-        for (frozen, initial) in [
-            (true, ProcessStatus::Running),
-            (false, ProcessStatus::Paused),
-        ] {
-            let agent = Arc::new(FakeAgent {
-                freezer_failure: Some(1),
-                ..Default::default()
-            });
-            let (mut inner, _) = new_container(agent.clone()).await;
-            inner.set_state(initial.clone()).await;
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            let error = inner.checkpoint_freeze(frozen, deadline).await.unwrap_err();
-            assert!(format!("{error:#}").contains("lost Agent freezer reply"));
-            assert!(matches!(
-                error.downcast_ref::<Error>(),
-                Some(Error::SandboxOperationDeadline(_))
-            ));
-            assert_eq!(inner.init_process.get_status().await, initial);
-            assert_eq!(agent.freezer_calls.lock().await.len(), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn checkpoint_freezer_rejects_expiry_and_stopped_tasks_before_agent() {
+    async fn record_checkpoint_freezer_rejects_expiry_and_stopped_tasks_before_agent() {
         let agent = Arc::new(FakeAgent::default());
         let (mut inner, _) = new_container(agent.clone()).await;
         assert!(inner
-            .checkpoint_freeze(true, tokio::time::Instant::now())
+            .record_checkpoint_freeze(true, tokio::time::Instant::now())
             .await
             .is_err());
         inner.set_state(ProcessStatus::Stopped).await;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        assert!(inner.checkpoint_freeze(true, deadline).await.is_err());
-        assert!(inner.checkpoint_freeze(false, deadline).await.is_err());
-        assert!(agent.freezer_calls.lock().await.is_empty());
+        assert!(inner
+            .record_checkpoint_freeze(true, deadline)
+            .await
+            .is_err());
+        assert!(inner
+            .record_checkpoint_freeze(false, deadline)
+            .await
+            .is_err());
     }
 
     #[tokio::test]

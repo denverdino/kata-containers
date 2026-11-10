@@ -55,6 +55,7 @@ mod passfd_io;
 mod pci;
 pub mod random;
 mod sandbox;
+mod sandbox_freezer;
 mod signal;
 mod storage;
 mod uevent;

@@ -87,16 +87,16 @@ macro_rules! impl_agent {
     ($($name: tt | $req: ty | $resp: ty | $new_timeout: expr),*) => {
         #[async_trait]
         impl Agent for KataAgent {
-            async fn verify_container_frozen(&self, req: crate::ContainerID, deadline: tokio::time::Instant) -> Result<crate::Empty> {
+            async fn verify_sandbox_frozen(&self, container_ids: Vec<String>, deadline: tokio::time::Instant) -> Result<crate::Empty> {
                 let (client, _, _) = tokio::time::timeout_at(deadline, self.get_agent_client())
                     .await.map_err(|_| checkpoint_deadline())?
                     .context("get frozen-state Agent client")?;
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() { return Err(checkpoint_deadline()); }
-                let mut request = protocols::agent::VerifyContainerFrozenRequest::new();
-                request.container_id = req.container_id;
+                let mut request = protocols::agent::VerifySandboxFrozenRequest::new();
+                request.container_ids = container_ids;
                 let timeout = remaining.as_nanos().min(i64::MAX as u128) as i64;
-                let response = tokio::time::timeout_at(deadline, client.verify_container_frozen(new_ttrpc_ctx(timeout), &request))
+                let response = tokio::time::timeout_at(deadline, client.verify_sandbox_frozen(new_ttrpc_ctx(timeout), &request))
                     .await.map_err(|_| checkpoint_deadline())??;
                 Ok(response.into())
             }
@@ -112,9 +112,9 @@ macro_rules! impl_agent {
                     .await.map_err(|_| checkpoint_deadline())??;
                 Ok(response.into())
             }
-            async fn freeze_container(
+            async fn freeze_sandbox(
                 &self,
-                req: crate::ContainerID,
+                container_ids: Vec<String>,
                 frozen: bool,
                 deadline: tokio::time::Instant,
             ) -> Result<crate::Empty> {
@@ -124,13 +124,11 @@ macro_rules! impl_agent {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() { return Err(checkpoint_deadline()); }
                 let timeout = remaining.as_nanos().min(i64::MAX as u128) as i64;
-                let response = tokio::time::timeout_at(deadline, async {
-                    if frozen {
-                        client.pause_container(new_ttrpc_ctx(timeout), &req.into()).await
-                    } else {
-                        client.resume_container(new_ttrpc_ctx(timeout), &req.into()).await
-                    }
-                }).await.map_err(|_| checkpoint_deadline())??;
+                let mut request = protocols::agent::SetSandboxFrozenRequest::new();
+                request.container_ids = container_ids;
+                request.frozen = frozen;
+                let response = tokio::time::timeout_at(deadline, client.set_sandbox_frozen(new_ttrpc_ctx(timeout), &request))
+                    .await.map_err(|_| checkpoint_deadline())??;
                 Ok(response.into())
             }
             #[instrument(skip(req))]
@@ -218,29 +216,17 @@ mod checkpoint_tests {
             self.sync_calls.lock().await.push(context.timeout_nano);
             Ok(empty::Empty::new())
         }
-        async fn pause_container(
+        async fn set_sandbox_frozen(
             &self,
             context: &TtrpcContext,
-            request: agent::PauseContainerRequest,
-        ) -> ttrpc::Result<empty::Empty> {
-            self.calls
-                .lock()
-                .await
-                .push((request.container_id, true, context.timeout_nano));
-            Ok(empty::Empty::new())
-        }
-
-        async fn resume_container(
-            &self,
-            context: &TtrpcContext,
-            request: agent::ResumeContainerRequest,
+            request: agent::SetSandboxFrozenRequest,
         ) -> ttrpc::Result<empty::Empty> {
             self.calls.lock().await.push((
-                request.container_id.clone(),
-                false,
+                request.container_ids.join(","),
+                request.frozen,
                 context.timeout_nano,
             ));
-            if request.container_id == "lost" {
+            if request.container_ids == ["lost"] {
                 return Err(ttrpc::Error::RpcStatus(ttrpc::get_status(
                     ttrpc::Code::DEADLINE_EXCEEDED,
                     "lost reply",
@@ -251,7 +237,7 @@ mod checkpoint_tests {
     }
 
     #[tokio::test]
-    async fn checkpoint_freezer_uses_existing_agent_rpc_with_operation_budget() {
+    async fn sandbox_freezer_sends_one_inventory_with_operation_budget() {
         let address =
             SocketAddr::from_abstract_name(format!("kata-checkpoint-agent-{}", std::process::id()))
                 .unwrap();
@@ -271,15 +257,15 @@ mod checkpoint_tests {
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         agent
-            .freeze_container(crate::ContainerID::new("main"), true, deadline)
+            .freeze_sandbox(vec!["main".into(), "sidecar".into()], true, deadline)
             .await
             .unwrap();
         agent
-            .freeze_container(crate::ContainerID::new("main"), false, deadline)
+            .freeze_sandbox(vec!["main".into(), "sidecar".into()], false, deadline)
             .await
             .unwrap();
         let error = agent
-            .freeze_container(crate::ContainerID::new("lost"), false, deadline)
+            .freeze_sandbox(vec!["lost".into()], false, deadline)
             .await
             .err()
             .expect("Agent deadline was discarded");
@@ -289,11 +275,7 @@ mod checkpoint_tests {
         // An exhausted operation must not submit an Agent request, even if the
         // transport and configured ordinary-request timeout remain available.
         assert!(agent
-            .freeze_container(
-                crate::ContainerID::new("expired"),
-                true,
-                tokio::time::Instant::now()
-            )
+            .freeze_sandbox(vec!["expired".into()], true, tokio::time::Instant::now())
             .await
             .is_err());
         agent.sync_filesystem(deadline).await.unwrap();
@@ -307,8 +289,14 @@ mod checkpoint_tests {
         drop(sync_calls);
         let calls = service.calls.lock().await;
         assert_eq!(calls.len(), 3);
-        assert_eq!((&calls[0].0, calls[0].1), (&"main".to_string(), true));
-        assert_eq!((&calls[1].0, calls[1].1), (&"main".to_string(), false));
+        assert_eq!(
+            (&calls[0].0, calls[0].1),
+            (&"main,sidecar".to_string(), true)
+        );
+        assert_eq!(
+            (&calls[1].0, calls[1].1),
+            (&"main,sidecar".to_string(), false)
+        );
         assert!(calls
             .iter()
             .all(|(_, _, timeout)| *timeout > 0 && *timeout <= 5_000_000_000));
@@ -354,9 +342,11 @@ mod checkpoint_tests {
                 agent.sync_filesystem(deadline),
             )));
         }
-        pending.push(Box::pin(tokio::task::unconstrained(
-            agent.freeze_container(crate::ContainerID::new("main"), true, deadline),
-        )));
+        pending.push(Box::pin(tokio::task::unconstrained(agent.freeze_sandbox(
+            vec!["main".into(), "sidecar".into()],
+            true,
+            deadline,
+        ))));
         let mut context = Context::from_waker(Waker::noop());
         for request in &mut pending {
             assert!(request.as_mut().poll(&mut context).is_pending());

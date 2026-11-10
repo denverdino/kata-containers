@@ -351,6 +351,18 @@ pub fn init_child() {
     }
 }
 
+fn prepare_exec_fifo(fifofd: RawFd) -> Result<OwnedFd> {
+    // Open before dropping credentials: the FIFO is root-owned and only its
+    // read permission is available to a non-root workload.
+    let fd = fcntl::open(
+        format!("/proc/self/fd/{fifofd}").as_str(),
+        OFlag::O_RDWR | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    unistd::close(fifofd)?;
+    Ok(fd)
+}
+
 fn do_init_child(cwfd: RawFd) -> Result<()> {
     lazy_static::initialize(&NAMESPACES);
     lazy_static::initialize(&DEFAULT_DEVICES);
@@ -662,6 +674,16 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
     // This ensures the init/exec process owns independent session ID, which aligns with runc behavior.
     unistd::setsid().context("create a new session")?;
 
+    // Create must publish a ready FIFO reader before the parent can freeze
+    // this task. O_RDWR opens without a peer and keeps read() blocked until
+    // Start writes its byte, even while the workload parent is frozen.
+    let exec_fifo = if init {
+        let fifofd = std::env::var(FIFO_FD)?.parse::<i32>()?;
+        Some(prepare_exec_fifo(fifofd)?)
+    } else {
+        None
+    };
+
     let guser = &oci_process.user();
 
     let uid = Uid::from_raw(guser.uid());
@@ -752,11 +774,6 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
     let args = oci_process.args().as_ref().unwrap_or(&default_vec).to_vec();
     let env = oci_process.env().as_ref().unwrap_or(&default_vec).to_vec();
 
-    let mut fifofd = -1;
-    if init {
-        fifofd = std::env::var(FIFO_FD)?.parse::<i32>().unwrap();
-    }
-
     // cleanup the env inherited from parent
     for (key, _) in env::vars() {
         env::remove_var(key);
@@ -800,15 +817,10 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
         unsafe { libc::ioctl(0, libc::TIOCSCTTY) };
     }
 
-    if init {
-        let fd = fcntl::open(
-            format!("/proc/self/fd/{fifofd}").as_str(),
-            OFlag::O_RDONLY | OFlag::O_CLOEXEC,
-            Mode::from_bits_truncate(0),
-        )?;
-        unistd::close(fifofd)?;
+    if let Some(fd) = exec_fifo {
         let buf: &mut [u8] = &mut [0];
-        unistd::read(fd, buf)?;
+        unistd::read(&fd, buf)?;
+        unistd::close(fd)?;
     }
 
     if init {
@@ -1858,6 +1870,81 @@ mod tests {
 
     fn sl() -> slog::Logger {
         slog_scope::logger()
+    }
+
+    #[tokio::test]
+    async fn sandbox_freezer_start_fifo_accepts_start_while_init_is_stopped() {
+        use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+        use std::process::Stdio;
+        use std::time::Duration;
+        if let Ok(fifo) = std::env::var("KATA_TEST_EXEC_FIFO") {
+            let path = fcntl::open(fifo.as_str(), OFlag::O_PATH, Mode::empty()).unwrap();
+            let reader = prepare_exec_fifo(path.into_raw_fd()).unwrap();
+            let uid: u32 = std::env::var("KATA_TEST_EXEC_UID")
+                .unwrap()
+                .parse()
+                .unwrap();
+            if uid != Uid::effective().as_raw() {
+                unistd::setgid(Gid::from_raw(uid)).unwrap();
+                unistd::setuid(Uid::from_raw(uid)).unwrap();
+            }
+            println!("\nFIFO-READY");
+            signal::kill(Pid::this(), Signal::SIGSTOP).unwrap();
+            let mut byte = [0];
+            assert_eq!(unistd::read(&reader, &mut byte).unwrap(), 1);
+            assert_eq!(byte, [42]);
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("exec.fifo");
+        unistd::mkfifo(&fifo, Mode::from_bits_truncate(0o644)).unwrap();
+        let mut users = vec![Uid::effective()];
+        if Uid::effective().is_root() {
+            users.push(Uid::from_raw(1000));
+        }
+        for uid in users {
+            // Exec a separate test process so normal parallel test runs never
+            // execute allocating Rust code after fork in the test harness.
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "container::tests::sandbox_freezer_start_fifo_accepts_start_while_init_is_stopped", "--nocapture"])
+                .env("KATA_TEST_EXEC_FIFO", &fifo)
+                .env("KATA_TEST_EXEC_UID", uid.as_raw().to_string())
+                .stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+            let pid = Pid::from_raw(child.id().unwrap() as i32);
+            let result = async {
+                let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+                loop {
+                    let line = lines
+                        .next_line()
+                        .await?
+                        .ok_or_else(|| anyhow!("init exited before FIFO readiness"))?;
+                    if line == "FIFO-READY" {
+                        break;
+                    }
+                }
+                let stopped = waitpid(pid, Some(WaitPidFlag::WUNTRACED))?;
+                anyhow::ensure!(
+                    matches!(stopped, WaitStatus::Stopped(_, Signal::SIGSTOP)),
+                    "init failed before FIFO readiness"
+                );
+                let writer =
+                    fcntl::open(&fifo, OFlag::O_WRONLY | OFlag::O_NONBLOCK, Mode::empty())?;
+                anyhow::ensure!(unistd::write(&writer, &[42])? == 1);
+                signal::kill(pid, Signal::SIGCONT)?;
+                anyhow::ensure!(
+                    child.wait().await?.success(),
+                    "queued Start was not consumed"
+                );
+                Ok::<_, anyhow::Error>(())
+            };
+            let result = tokio::time::timeout(Duration::from_secs(10), result).await;
+            if !matches!(&result, Ok(Ok(()))) {
+                if let Err(error) = child.kill().await {
+                    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+                }
+            }
+            result.unwrap().unwrap();
+        }
     }
 
     #[test]

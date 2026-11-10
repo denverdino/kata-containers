@@ -894,9 +894,6 @@ impl Container {
                 && inner.rootfs.len() == 1,
             "task adoption requires prepared host resources"
         );
-        self.agent
-            .verify_container_frozen(self.container_id.clone().into(), deadline)
-            .await?;
         self.pid = pid;
         inner.init_process.pid = pid;
         inner.set_state(ProcessStatus::Paused).await;
@@ -1009,7 +1006,7 @@ impl Container {
         Ok(bindings)
     }
 
-    pub(super) async fn checkpoint_freeze(
+    pub(super) async fn record_checkpoint_freeze(
         &self,
         frozen: bool,
         deadline: tokio::time::Instant,
@@ -1017,7 +1014,7 @@ impl Container {
         let mut inner = tokio::time::timeout_at(deadline, self.inner.write())
             .await
             .map_err(|_| Error::SandboxOperationDeadline("waiting for task freezer".into()))?;
-        inner.checkpoint_freeze(frozen, deadline).await
+        inner.record_checkpoint_freeze(frozen, deadline).await
     }
 
     pub(super) async fn checkpoint_event_guard(

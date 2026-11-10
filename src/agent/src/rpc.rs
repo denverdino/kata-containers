@@ -220,6 +220,35 @@ fn filesystem_sync_timeout() -> ttrpc::Error {
     ))
 }
 
+fn sandbox_workload_freezer(
+    sandbox: &Sandbox,
+    ids: &[String],
+) -> anyhow::Result<crate::sandbox_freezer::SandboxFreezer> {
+    let inventory: std::collections::HashSet<_> = ids.iter().collect();
+    anyhow::ensure!(
+        !ids.is_empty()
+            && inventory.len() == ids.len()
+            && inventory.len() == sandbox.containers.len()
+            && sandbox.containers.keys().all(|id| inventory.contains(id)),
+        "Sandbox task inventory differs"
+    );
+    let paths = ids
+        .iter()
+        .map(|id| {
+            sandbox.containers[id]
+                .cgroup_manager
+                .get_cgroup_path("freezer")
+                .map(PathBuf::from)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let root = Path::new("/sys/fs/cgroup");
+    crate::sandbox_freezer::SandboxFreezer::new(
+        root,
+        &paths,
+        &crate::sandbox_freezer::agent_cgroup(root)?,
+    )
+}
+
 async fn confirm_freezer(
     manager: Arc<dyn rustjail::cgroups::Manager + Send + Sync>,
     expected: FreezerState,
@@ -1288,41 +1317,85 @@ impl agent_ttrpc::AgentService for AgentService {
             .map_ttrpc_err(same)?
     }
 
-    async fn verify_container_frozen(
+    async fn verify_sandbox_frozen(
         &self,
         ctx: &TtrpcContext,
-        req: protocols::agent::VerifyContainerFrozenRequest,
+        req: protocols::agent::VerifySandboxFrozenRequest,
     ) -> ttrpc::Result<Empty> {
-        trace_rpc_call!(ctx, "verify_container_frozen", req);
+        trace_rpc_call!(ctx, "verify_sandbox_frozen", req);
         let deadline = freezer_deadline(ctx);
         tokio::time::timeout_at(deadline, is_allowed(&req))
             .await
             .map_err(|_| freezer_timeout())??;
-        let manager = {
-            let mut sandbox = tokio::time::timeout_at(deadline, self.sandbox.lock())
-                .await
-                .map_err(|_| freezer_timeout())?;
-            sandbox
-                .get_container(&req.container_id)
-                .map_ttrpc_err(ttrpc::Code::NOT_FOUND, "restored container not found")?
-                .cgroup_manager
-                .clone()
-        };
-        let state = tokio::time::timeout_at(
+        let sandbox = tokio::time::timeout_at(deadline, self.sandbox.clone().lock_owned())
+            .await
+            .map_err(|_| freezer_timeout())?;
+        tokio::time::timeout_at(
             deadline,
-            tokio::task::spawn_blocking(move || manager.freezer_state()),
+            tokio::task::spawn_blocking(move || {
+                sandbox_workload_freezer(&sandbox, &req.container_ids)?.verify()
+            }),
+        )
+        .await
+        .map_err(|_| freezer_timeout())?
+        .map_ttrpc_err(same)?
+        .map_err(|error| get_rpc_status(ttrpc::Code::FAILED_PRECONDITION, error.to_string()))?;
+        Ok(Empty::new())
+    }
+
+    async fn set_sandbox_frozen(
+        &self,
+        ctx: &TtrpcContext,
+        req: protocols::agent::SetSandboxFrozenRequest,
+    ) -> ttrpc::Result<Empty> {
+        trace_rpc_call!(ctx, "set_sandbox_frozen", req);
+        let deadline = freezer_deadline(ctx);
+        tokio::time::timeout_at(deadline, is_allowed(&req))
+            .await
+            .map_err(|_| freezer_timeout())??;
+        let sandbox = tokio::time::timeout_at(deadline, self.sandbox.clone().lock_owned())
+            .await
+            .map_err(|_| freezer_timeout())?;
+        let frozen = req.frozen;
+        let (barrier, _sandbox) = tokio::time::timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || {
+                let barrier = sandbox_workload_freezer(&sandbox, &req.container_ids)?;
+                // Check the budget before any Guest effect. A lost reply retains
+                // Sandbox ownership on the host and requires supervised teardown.
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "Sandbox freezer deadline expired"
+                );
+                barrier.set(frozen)?;
+                Ok::<_, anyhow::Error>((Arc::new(barrier), sandbox))
+            }),
         )
         .await
         .map_err(|_| freezer_timeout())?
         .map_ttrpc_err(same)?
         .map_ttrpc_err(same)?;
-        if !matches!(state, FreezerState::Frozen) {
-            return Err(ttrpc::Error::RpcStatus(ttrpc::get_status(
-                ttrpc::Code::FAILED_PRECONDITION,
-                "restored workload cgroup is not frozen",
-            )));
+        let mut poll = tokio::time::interval(Duration::from_millis(1));
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(freezer_timeout());
+            }
+            let query = barrier.clone();
+            let observed = tokio::time::timeout_at(
+                deadline,
+                tokio::task::spawn_blocking(move || query.is_frozen()),
+            )
+            .await
+            .map_err(|_| freezer_timeout())?
+            .map_ttrpc_err(same)?
+            .map_ttrpc_err(same)?;
+            if observed == frozen {
+                return Ok(Empty::new());
+            }
+            tokio::time::timeout_at(deadline, poll.tick())
+                .await
+                .map_err(|_| freezer_timeout())?;
         }
-        Ok(Empty::new())
     }
 
     async fn remove_stale_virtiofs_share_mounts(

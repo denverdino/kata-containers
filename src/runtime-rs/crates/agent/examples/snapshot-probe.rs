@@ -6,8 +6,8 @@
 //! keep Agent ownership in the shim's sandbox and container manager.
 
 use agent::{
-    kata::KataAgent, Agent, AgentManager, ContainerID, GetGuestDetailsRequest,
-    AGENT_FEATURE_FILESYSTEM_SYNC, AGENT_FEATURE_FREEZER_COMPLETION,
+    kata::KataAgent, Agent, AgentManager, GetGuestDetailsRequest, AGENT_FEATURE_FILESYSTEM_SYNC,
+    AGENT_FEATURE_SANDBOX_FREEZER,
 };
 use anyhow::{ensure, Context, Result};
 use kata_types::config::Agent as AgentConfig;
@@ -25,7 +25,10 @@ async fn main() -> Result<()> {
     let socket = address
         .strip_prefix("hvsock://")
         .context("qualification requires a hybrid-vsock Agent address")?;
-    ensure!(Path::new(socket).is_absolute(), "Agent socket must be absolute");
+    ensure!(
+        Path::new(socket).is_absolute(),
+        "Agent socket must be absolute"
+    );
     let first = arguments
         .next()
         .context("missing probe mode or sandbox ID")?;
@@ -57,21 +60,14 @@ async fn main() -> Result<()> {
         .agent_details
         .context("missing Guest Agent details")?
         .extra_features;
-    for feature in [
-        AGENT_FEATURE_FREEZER_COMPLETION,
-        AGENT_FEATURE_FILESYSTEM_SYNC,
-    ] {
+    for feature in [AGENT_FEATURE_SANDBOX_FREEZER, AGENT_FEATURE_FILESYSTEM_SYNC] {
         ensure!(
             features.iter().any(|item| item == feature),
             "missing Guest feature {feature}"
         );
     }
     if verify_only {
-        for task in &tasks {
-            agent
-                .verify_container_frozen(ContainerID::new(task), deadline)
-                .await?;
-        }
+        agent.verify_sandbox_frozen(tasks.clone(), deadline).await?;
         agent.stop().await;
         println!(
             "{}",
@@ -80,11 +76,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if thaw_only {
-        for task in &tasks {
-            agent
-                .freeze_container(ContainerID::new(task), false, deadline)
-                .await?;
-        }
+        agent.freeze_sandbox(tasks.clone(), false, deadline).await?;
         agent.stop().await;
         println!(
             "{}",
@@ -92,36 +84,18 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let mut attempted = Vec::new();
     let result = async {
-        for task in &tasks {
-            // Include a lost freezer reply in cleanup; its guest effect may
-            // have completed even though this request did not return success.
-            attempted.push(task);
-            agent
-                .freeze_container(ContainerID::new(task), true, deadline)
-                .await?;
-        }
+        agent.freeze_sandbox(tasks.clone(), true, deadline).await?;
         agent.sync_filesystem(deadline).await?;
         Ok::<_, anyhow::Error>(())
     }
     .await;
     let cleanup_deadline = Instant::now() + Duration::from_secs(20);
-    let mut cleanup_errors = Vec::new();
-    for task in attempted.into_iter().rev() {
-        if let Err(error) = agent
-            .freeze_container(ContainerID::new(task), false, cleanup_deadline)
-            .await
-        {
-            cleanup_errors.push(format!("{task}: {error:#}"));
-        }
-    }
+    let cleanup = agent
+        .freeze_sandbox(tasks.clone(), false, cleanup_deadline)
+        .await;
     agent.stop().await;
-    ensure!(
-        cleanup_errors.is_empty(),
-        "probe thaw was not confirmed: {}",
-        cleanup_errors.join("; ")
-    );
+    cleanup.context("probe Sandbox thaw was not confirmed")?;
     result?;
     println!(
         "{}",
