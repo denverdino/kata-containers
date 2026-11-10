@@ -404,6 +404,15 @@ impl Vm {
             .ok_or_else(|| terminal("capture was not completely confirmed"))
     }
 
+    /// Confirm the generation still owns its complete CPU and device hold.
+    pub fn verify_capture(&self, generation: u64, deadline: Instant) -> CaptureResult<()> {
+        self.held_report(generation, deadline)?;
+        if self.instance_state() != InstanceState::Paused {
+            return Err(terminal("held VM is not paused"));
+        }
+        Ok(())
+    }
+
     /// Release the original device set, then explicitly resume CPUs if requested.
     pub fn end_capture(
         &mut self,

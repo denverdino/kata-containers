@@ -60,6 +60,12 @@ impl crate::snapshot::SnapshotHypervisor for Dragonball {
     async fn hold_snapshot(&self, generation: u64, deadline: Instant) -> Result<()> {
         self.begin_capture(generation, deadline).await.map(|_| ())
     }
+    async fn verify_snapshot_held(&self, generation: u64, deadline: Instant) -> Result<()> {
+        self.snapshot_operation(deadline, move |inner| {
+            inner.vmm_instance.verify_capture(generation, deadline)
+        })
+        .await
+    }
     async fn save_snapshot(
         &self,
         generation: u64,
@@ -281,8 +287,8 @@ impl Dragonball {
         .await
     }
 
-    /// Poll only after native execution has resumed with workload cgroups
-    /// still frozen. The guest must run to acknowledge the transport reset.
+    /// Poll after native execution resumes. The guest must run to acknowledge
+    /// the transport reset; application tasks run during this handshake too.
     pub async fn finalize_restore(&self, deadline: Instant) -> Result<bool> {
         self.snapshot_operation(deadline, move |inner| {
             inner.vmm_instance.finalize_restore(deadline)

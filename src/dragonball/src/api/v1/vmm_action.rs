@@ -236,6 +236,14 @@ pub enum VmmAction {
         /// Common transition deadline.
         deadline: std::time::Instant,
     },
+    /// Verify an existing CPU/device hold without changing execution.
+    #[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]
+    VerifyCapture {
+        /// Current held generation.
+        generation: u64,
+        /// Verification deadline.
+        deadline: std::time::Instant,
+    },
     /// Release the original generation; optionally let guest CPUs run.
     #[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]
     EndCapture {
@@ -507,6 +515,7 @@ impl VmmService {
             && !matches!(
                 request,
                 VmmAction::BeginCapture { .. }
+                    | VmmAction::VerifyCapture { .. }
                     | VmmAction::EndCapture { .. }
                     | VmmAction::ExportHeldSnapshot { .. }
                     | VmmAction::ExportHeldState { .. }
@@ -595,6 +604,18 @@ impl VmmService {
                 .and_then(|vm| {
                     vm.begin_capture(generation, deadline)
                         .map(VmmData::CaptureReport)
+                        .map_err(VmmActionError::Capture)
+                }),
+            #[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]
+            VmmAction::VerifyCapture {
+                generation,
+                deadline,
+            } => vmm
+                .get_vm_mut()
+                .ok_or(VmmActionError::InvalidVMID)
+                .and_then(|vm| {
+                    vm.verify_capture(generation, deadline)
+                        .map(|_| VmmData::Empty)
                         .map_err(VmmActionError::Capture)
                 }),
             #[cfg(all(target_arch = "x86_64", feature = "virtio-blk", feature = "virtio-net"))]

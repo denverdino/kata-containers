@@ -557,9 +557,7 @@ impl VirtSandbox {
             .require_memory_restore_target()
     }
 
-    pub(crate) async fn connect_memory_guest(&self, context: &CheckpointContext) -> Result<()> {
-        let generation = context.operation.sequence;
-        let deadline = context.deadline;
+    pub(crate) async fn prepare_memory_guest(&self) -> Result<()> {
         self.restore_pending.store(true, Ordering::Release);
         self.remember_vmm_process().await;
         let sandbox = self.clone();
@@ -570,6 +568,13 @@ impl VirtSandbox {
         });
         self.inner.write().await.vmm_exit_watched = true;
         self.resource_manager.setup_after_memory_restore().await?;
+        self.inner.write().await.created_at = Some(SystemTime::now());
+        Ok(())
+    }
+
+    pub(crate) async fn connect_memory_guest(&self, context: &CheckpointContext) -> Result<()> {
+        let generation = context.operation.sequence;
+        let deadline = context.deadline;
         let native = self.snapshot_hypervisor()?;
         let started = std::time::Instant::now();
         native
@@ -607,13 +612,12 @@ impl VirtSandbox {
         connected??;
         let mut inner = self.inner.write().await;
         inner.state = SandboxState::Running;
-        inner.created_at = Some(SystemTime::now());
         Ok(())
     }
 
     pub(crate) async fn activate_memory_guest(&self, deadline: tokio::time::Instant) -> Result<()> {
-        // These helpers normally apply only to templates. MEMORY also needs
-        // fresh entropy and host time before workload cgroups thaw.
+        // Application tasks and the Agent have resumed together. Refresh the
+        // guest before activation succeeds; this does not gate local execution.
         let mut config = self.snapshot_config().await;
         config.vm_template.boot_from_template = true;
         tokio::time::timeout_at(deadline, async {
@@ -624,21 +628,13 @@ impl VirtSandbox {
         .await?
     }
 
-    pub(crate) async fn verify_memory_guest(
-        &self,
-        tasks: &[common::types::SandboxRestoreTask],
-        deadline: tokio::time::Instant,
-    ) -> Result<()> {
+    pub(crate) async fn verify_memory_hold(&self, context: &CheckpointContext) -> Result<()> {
         anyhow::ensure!(
-            self.inner.read().await.state == SandboxState::Running
-                && !self.vmm_exit_confirmed.is_cancelled(),
+            !self.vmm_exit_confirmed.is_cancelled(),
             "prepared MEMORY VM has exited"
         );
-        self.agent
-            .verify_sandbox_frozen(
-                tasks.iter().map(|task| task.task_id.clone()).collect(),
-                deadline,
-            )
+        self.snapshot_hypervisor()?
+            .verify_snapshot_held(context.operation.sequence, context.deadline.into_std())
             .await?;
         Ok(())
     }

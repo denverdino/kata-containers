@@ -6,13 +6,15 @@ use std::{fs::File, sync::Arc, time::Instant};
 use anyhow::Result;
 use async_trait::async_trait;
 
-/// Native operations below the Sandbox transaction. The caller freezes tasks,
-/// owns the private artifact directory and joins storage jobs before releasing
-/// the hold. Native formats and device validation remain in each backend.
+/// Native operations below the Sandbox transaction. The hold stops vCPUs and
+/// device writers; the caller owns the private artifact directory and joins
+/// storage jobs before release. Native formats remain in each backend.
 #[async_trait]
 pub trait SnapshotHypervisor: Send + Sync {
     async fn validate_snapshot(&self, generation: u64, deadline: Instant) -> Result<()>;
     async fn hold_snapshot(&self, generation: u64, deadline: Instant) -> Result<()>;
+    /// Confirm the existing generation is held without changing VM execution.
+    async fn verify_snapshot_held(&self, generation: u64, deadline: Instant) -> Result<()>;
     async fn save_snapshot(
         &self,
         generation: u64,

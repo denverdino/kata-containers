@@ -266,7 +266,7 @@ impl Fixture {
         *manager.checkpoint.lock().await = CheckpointTasks {
             operation_id: Some("lost-thaw-reply".into()),
             tasks: [sid.clone()].into(),
-            frozen: [sid.clone()].into(),
+            paused: [sid.clone()].into(),
             uncertain: [sid.clone()].into(),
             event_guards: [(sid, guard)].into(),
             ..Default::default()
@@ -308,10 +308,10 @@ impl Fixture {
         let session = self.manager.checkpoint.lock().await;
         assert_eq!(session.operation_id.as_deref(), Some("lost-thaw-reply"));
         assert_eq!(
-            session.frozen,
+            session.paused,
             [self.process.container_id().to_string()].into()
         );
-        assert_eq!(session.uncertain, session.frozen);
+        assert_eq!(session.uncertain, session.paused);
         assert_eq!(session.event_guards.len(), guards);
     }
 }

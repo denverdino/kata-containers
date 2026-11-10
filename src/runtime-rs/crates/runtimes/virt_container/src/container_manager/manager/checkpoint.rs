@@ -20,7 +20,7 @@ use super::VirtContainerManager;
 pub(super) struct CheckpointTasks {
     operation_id: Option<String>,
     tasks: HashSet<String>,
-    frozen: HashSet<String>,
+    paused: HashSet<String>,
     uncertain: HashSet<String>,
     retired: bool,
     event_guards: HashMap<String, tokio::sync::OwnedRwLockWriteGuard<()>>,
@@ -287,7 +287,11 @@ impl VirtContainerManager {
             return Ok(());
         }
         anyhow::ensure!(
-            session.frozen == tasks && session.event_guards.len() == tasks.len(),
+            session.operation_id.as_deref()
+                == Some(context.operation.identity.operation_id.as_str())
+                && session.tasks == tasks
+                && session.event_guards.len() == tasks.len()
+                && (context.operation.plan.fidelity == Fidelity::Memory || session.paused == tasks),
             "source task hold is incomplete"
         );
         let containers = tokio::time::timeout_at(context.deadline, self.containers.read()).await?;
@@ -394,10 +398,12 @@ impl ContainerCheckpointRestore for VirtContainerManager {
     ) -> Result<()> {
         budget(context)?;
         let recovering = context.operation.phase != Phase::Admitted;
-        if !recovering {
+        if context.operation.plan.fidelity != Fidelity::Memory && !recovering {
             self.verify_checkpoint_agent(context.deadline, context.operation.plan.fidelity)
                 .await?;
-        } else if self.checkpoint_agent_verified.get().is_none() {
+        } else if context.operation.plan.fidelity != Fidelity::Memory
+            && self.checkpoint_agent_verified.get().is_none()
+        {
             return Err(Error::SandboxOperationPrecondition(
                 "checkpoint Agent ownership was lost".into(),
             )
@@ -458,7 +464,7 @@ impl ContainerCheckpointRestore for VirtContainerManager {
         // belongs to its caller and must not be adopted by this transaction.
         for task in tasks {
             containers[&task.task_id]
-                .checkpoint_profile(session.frozen.contains(&task.task_id), context.deadline)
+                .checkpoint_profile(session.paused.contains(&task.task_id), context.deadline)
                 .await?;
         }
         session.operation_id = Some(id.clone());
@@ -472,7 +478,12 @@ impl ContainerCheckpointRestore for VirtContainerManager {
                 session.event_guards.insert(task.task_id.clone(), guard);
             }
         }
-        if session.frozen.is_empty() {
+        if context.operation.plan.fidelity == Fidelity::Memory {
+            // Native capture stops every vCPU and device writer. Keep Guest
+            // cgroups runnable in RAM so Agent and applications resume together.
+            return Ok(());
+        }
+        if session.paused.is_empty() {
             if let Err(error) = self
                 .agent
                 .freeze_sandbox(
@@ -485,7 +496,7 @@ impl ContainerCheckpointRestore for VirtContainerManager {
                 session.uncertain = session.tasks.clone();
                 return Err(sandbox_freezer_error(error));
             }
-            session.frozen = session.tasks.clone();
+            session.paused = session.tasks.clone();
             for task in tasks {
                 if let Err(error) = containers[&task.task_id]
                     .record_checkpoint_freeze(true, context.deadline)
@@ -521,11 +532,29 @@ impl ContainerCheckpointRestore for VirtContainerManager {
         let cold_restore = context.operation.identity.kind
             == common::snapshot::operation::OperationKind::Restore
             && context.operation.plan.fidelity != Fidelity::Memory;
-        if !session.frozen.is_empty() {
+        let memory_restore = context.operation.identity.kind
+            == common::snapshot::operation::OperationKind::Restore
+            && context.operation.plan.fidelity == Fidelity::Memory;
+        if !session.paused.is_empty() {
             anyhow::ensure!(
-                session.frozen == session.tasks,
-                "Sandbox freezer inventory is incomplete"
+                session.paused == session.tasks,
+                "paused task inventory is incomplete"
             );
+            if memory_restore {
+                // Complete has resumed the VM and connected the Agent. Guest
+                // tasks already run; attach IO and update only host Task state.
+                for task in tasks {
+                    if let Err(error) = containers[&task.task_id]
+                        .activate_memory_task(self.containers.clone(), context.deadline)
+                        .await
+                    {
+                        session.uncertain = session.tasks.clone();
+                        return Err(error);
+                    }
+                }
+                session.paused.clear();
+                return Ok(());
+            }
             // Cold tasks wait in exec.fifo under the frozen parent. Queue every
             // Start before opening the barrier, so none can execute early.
             if cold_restore {
@@ -565,7 +594,7 @@ impl ContainerCheckpointRestore for VirtContainerManager {
                     }
                 }
             }
-            session.frozen.clear();
+            session.paused.clear();
         }
         if context.operation.identity.kind != common::snapshot::operation::OperationKind::Restore {
             *session = CheckpointTasks::default();
@@ -586,22 +615,14 @@ impl ContainerCheckpointRestore for VirtContainerManager {
         restored: &[RestoredSandboxTask],
         context: &CheckpointContext,
     ) -> Result<()> {
-        let started = std::time::Instant::now();
-        let ready = self
-            .verify_checkpoint_agent(context.deadline, Fidelity::Memory)
-            .await;
-        info!(sl!(), "sandbox snapshot phase";
-            "operation_id" => context.operation.identity.operation_id.as_str(),
-            "sandbox_id" => context.operation.identity.sandbox_id.as_str(),
-            "generation" => context.operation.sequence,
-            "phase" => "restore-agent-ready",
-            "duration_ms" => started.elapsed().as_secs_f64() * 1000.0,
-            "success" => ready.is_ok());
-        ready?;
+        if context.operation.plan.fidelity != Fidelity::Memory {
+            self.verify_checkpoint_agent(context.deadline, context.operation.plan.fidelity)
+                .await?;
+        }
         let started = std::time::Instant::now();
         let mut session = tokio::time::timeout_at(context.deadline, self.checkpoint.lock()).await?;
         if session.operation_id.as_deref() == Some(context.operation.identity.operation_id.as_str())
-            && session.frozen.len() == tasks.len()
+            && session.paused.len() == tasks.len()
             && session.uncertain.is_empty()
         {
             return Ok(());
@@ -637,32 +658,27 @@ impl ContainerCheckpointRestore for VirtContainerManager {
                 .await?;
             session.event_guards.insert(task.task_id.clone(), guard);
         }
-        let inventory = tasks.iter().map(|task| task.task_id.clone()).collect();
-        let barrier = if context.operation.plan.fidelity == Fidelity::Memory {
-            self.agent
-                .verify_sandbox_frozen(inventory, context.deadline)
-                .await
-        } else {
-            self.agent
+        if context.operation.plan.fidelity != Fidelity::Memory {
+            let inventory = tasks.iter().map(|task| task.task_id.clone()).collect();
+            if let Err(error) = self
+                .agent
                 .freeze_sandbox(inventory, true, context.deadline)
                 .await
-        };
-        if let Err(error) = barrier {
-            session.uncertain = session.tasks.clone();
-            return Err(sandbox_freezer_error(error));
+            {
+                session.uncertain = session.tasks.clone();
+                return Err(sandbox_freezer_error(error));
+            }
         }
         for task in tasks {
             let container = containers
                 .get_mut(&task.task_id)
                 .context("prepared task disappeared")?;
             if context.operation.plan.fidelity == Fidelity::Memory {
-                container
-                    .adopt_memory_task(pid, self.containers.clone(), context.deadline)
-                    .await?;
+                container.prepare_memory_task(pid, context.deadline).await?;
             } else {
                 container.verify_cold_task(context.deadline).await?;
             }
-            session.frozen.insert(task.task_id.clone());
+            session.paused.insert(task.task_id.clone());
         }
         info!(sl!(), "sandbox snapshot phase";
             "operation_id" => context.operation.identity.operation_id.as_str(),
@@ -681,7 +697,7 @@ impl ContainerCheckpointRestore for VirtContainerManager {
             return Ok(());
         }
         anyhow::ensure!(
-            session.frozen.is_empty(),
+            session.paused.is_empty(),
             "restore exit publication is not ready to commit"
         );
         self.restore_pending
@@ -738,7 +754,7 @@ mod tests {
             tasks: tasks.clone(),
             ..Default::default()
         };
-        session.frozen.insert("main".into());
+        session.paused.insert("main".into());
         session.check_owner("capture-one", &tasks).unwrap();
         assert!(session.check_owner("capture-two", &tasks).is_err());
         let partial = ["main".to_string()].iter().cloned().collect();
@@ -746,7 +762,7 @@ mod tests {
         session.uncertain.insert("sidecar".into());
         assert!(session.check_owner("capture-one", &tasks).is_err());
         assert!(session.check_owner("capture-two", &tasks).is_err());
-        assert!(session.frozen.contains("main"));
+        assert!(session.paused.contains("main"));
     }
 }
 

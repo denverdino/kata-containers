@@ -28,7 +28,11 @@ fn backend_expired_ram_export_keeps_output_and_dirty_history() {
     let ram = vm.address_space.vm_memory().unwrap();
     ram.write_slice(&[0x71; 4096], GuestAddress(0x5000))
         .unwrap();
+    assert!(vm.verify_capture(1, deadline()).is_err());
     vm.begin_capture(1, deadline()).unwrap();
+    vm.verify_capture(1, deadline()).unwrap();
+    assert!(vm.verify_capture(2, deadline()).is_err());
+    assert!(vm.verify_capture(1, Instant::now()).is_err());
     let state = TempFile::new().unwrap();
     let memory = TempFile::new().unwrap();
     memory
@@ -58,6 +62,9 @@ fn backend_expired_ram_export_keeps_output_and_dirty_history() {
     memory.as_file().read_exact_at(&mut page, 0x5000).unwrap();
     assert_eq!(page, [0x71; 4096]);
     vm.end_capture(1, deadline(), false).unwrap();
+    // A paused CPU alone does not prove that device writers remain held.
+    assert_eq!(vm.instance_state(), InstanceState::Paused);
+    assert!(vm.verify_capture(1, deadline()).is_err());
     vm.vcpu_manager().unwrap().exit_all_vcpus().unwrap();
 }
 

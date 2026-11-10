@@ -600,6 +600,20 @@ impl VmmInstance {
     }
 
     #[cfg(target_arch = "x86_64")]
+    pub fn verify_capture(&self, generation: u64, deadline: Instant) -> Result<()> {
+        match self.request_until(
+            VmmAction::VerifyCapture {
+                generation,
+                deadline,
+            },
+            deadline,
+        )? {
+            VmmData::Empty => Ok(()),
+            _ => anyhow::bail!("VMM returned an invalid held-state response"),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
     pub fn export_held_snapshot(
         &self,
         generation: u64,

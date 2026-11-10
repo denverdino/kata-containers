@@ -343,7 +343,7 @@ impl Manifest {
         );
         let mut manifest: Self = serde_json::from_slice(&data)?;
         ensure!(
-            manifest.version == 1 && manifest.generation > 0,
+            manifest.version == 2 && manifest.generation > 0,
             "invalid MEMORY version or generation"
         );
         require_profile(&manifest.plan, manifest.tasks.len())?;
@@ -586,7 +586,7 @@ impl SandboxCheckpointRestore for KataSnapshot {
                 .await?;
         }
         let manifest = Manifest {
-            version: 1,
+            version: 2,
             sandbox_id: req.sandbox_id.clone(),
             backend: self.sandbox.snapshot_backend().await,
             generation: context.operation.sequence,
@@ -942,9 +942,7 @@ impl SandboxCheckpointRestore for KataSnapshot {
         );
         if let Some(info) = &session.prepared {
             if session.manifest.plan.fidelity == Fidelity::Memory {
-                self.sandbox
-                    .verify_memory_guest(&req.tasks, context.deadline)
-                    .await?;
+                self.sandbox.verify_memory_hold(context).await?;
             } else {
                 self.sandbox.verify_cold_guest(context.deadline).await?;
                 self.containers
@@ -1007,7 +1005,8 @@ impl SandboxCheckpointRestore for KataSnapshot {
                 "duration_ms" => started.elapsed().as_secs_f64() * 1000.0,
                 "success" => loaded.is_ok());
             loaded?;
-            self.sandbox.connect_memory_guest(context).await?;
+            self.sandbox.prepare_memory_guest().await?;
+            self.sandbox.verify_memory_hold(context).await?;
         } else {
             self.sandbox.prepare_cold_guest(context.deadline).await?;
             self.containers
@@ -1049,8 +1048,15 @@ impl SandboxCheckpointRestore for KataSnapshot {
             .clone()
             .context("restore is not prepared")?;
         if session.manifest.plan.fidelity == Fidelity::Memory {
+            // Every host resource and task record is ready while native CPUs
+            // remain held. Complete is the first permission to run the guest.
+            self.sandbox.verify_memory_hold(context).await?;
             let started = std::time::Instant::now();
-            let activated = self.sandbox.activate_memory_guest(context.deadline).await;
+            let activated = async {
+                self.sandbox.connect_memory_guest(context).await?;
+                self.sandbox.activate_memory_guest(context.deadline).await
+            }
+            .await;
             info!(sl!(), "sandbox snapshot phase";
                 "operation_id" => context.operation.identity.operation_id.as_str(),
                 "sandbox_id" => context.operation.identity.sandbox_id.as_str(),

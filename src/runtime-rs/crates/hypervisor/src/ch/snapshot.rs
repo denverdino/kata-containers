@@ -54,6 +54,7 @@ pub(super) struct SnapshotState {
 enum Operation {
     Validate(u64),
     Hold(u64),
+    VerifyHeld(u64),
     Save(u64, Arc<File>),
     Load(u64, Arc<File>, Arc<File>),
     Resume(u64),
@@ -70,6 +71,11 @@ impl SnapshotHypervisor for CloudHypervisor {
     }
     async fn hold_snapshot(&self, generation: u64, deadline: Instant) -> Result<()> {
         self.native_operation(Operation::Hold(generation), deadline)
+            .await
+            .map(|_| ())
+    }
+    async fn verify_snapshot_held(&self, generation: u64, deadline: Instant) -> Result<()> {
+        self.native_operation(Operation::VerifyHeld(generation), deadline)
             .await
             .map(|_| ())
     }
@@ -184,6 +190,14 @@ impl CloudHypervisorInner {
             "MEMORY requires a read-only boot image"
         );
         ensure!(
+            self.config
+                .shared_fs
+                .virtio_fs_extra_args
+                .iter()
+                .any(|arg| arg == "--thread-pool-size=0"),
+            "MEMORY requires synchronous virtiofsd queue processing"
+        );
+        ensure!(
             self.snapshot.phase != Phase::Unknown,
             "Cloud Hypervisor snapshot outcome requires teardown"
         );
@@ -228,6 +242,16 @@ impl CloudHypervisorInner {
                     "Cloud Hypervisor did not pause"
                 );
                 self.snapshot.phase = Phase::Held;
+            }
+            Operation::VerifyHeld(generation) => {
+                self.require_generation(generation)?;
+                ensure!(
+                    matches!(
+                        self.snapshot.phase,
+                        Phase::Held | Phase::Saved | Phase::Loaded
+                    ) && matches!(self.snapshot_info(deadline).await?.state, State::Paused),
+                    "Cloud Hypervisor snapshot is not held"
+                );
             }
             Operation::Save(generation, directory) => {
                 self.require_generation(generation)?;
@@ -904,6 +928,20 @@ mod tests {
         );
         let mut pmem = boot_config(crate::VM_ROOTFS_DRIVER_PMEM);
         assert!(ch.rebind_snapshot(&mut pmem, &writable).await.is_err());
+    }
+
+    #[test]
+    fn snapshot_ch_requires_serial_filesystem_workers() {
+        let mut ch = CloudHypervisorInner::default();
+        ch.config.boot_info.image = "/image".into();
+        for (args, supported) in [
+            (vec![], false),
+            (vec!["--thread-pool-size=4".into()], false),
+            (vec!["--thread-pool-size=0".into()], true),
+        ] {
+            ch.config.shared_fs.virtio_fs_extra_args = args;
+            assert_eq!(ch.snapshot_profile().is_ok(), supported);
+        }
     }
 
     #[test]

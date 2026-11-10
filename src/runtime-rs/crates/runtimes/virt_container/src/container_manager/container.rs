@@ -882,10 +882,9 @@ impl Container {
         Ok((path, mounts))
     }
 
-    pub(super) async fn adopt_memory_task(
+    pub(super) async fn prepare_memory_task(
         &mut self,
         pid: u32,
-        containers: Arc<RwLock<HashMap<String, Container>>>,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
         let mut inner = tokio::time::timeout_at(deadline, self.inner.write()).await?;
@@ -897,12 +896,26 @@ impl Container {
         self.pid = pid;
         inner.init_process.pid = pid;
         inner.set_state(ProcessStatus::Paused).await;
+        Ok(())
+    }
+
+    pub(super) async fn activate_memory_task(
+        &self,
+        containers: Arc<RwLock<HashMap<String, Container>>>,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let mut inner = tokio::time::timeout_at(deadline, self.inner.write()).await?;
+        anyhow::ensure!(
+            inner.init_process.get_status().await == ProcessStatus::Paused,
+            "task activation requires prepared host state"
+        );
         let process = inner.init_process.process.clone();
         let io = inner.new_container_io(&process).await?;
         inner
             .init_process
             .start_io_and_wait(containers, self.agent.clone(), io)
             .await?;
+        inner.set_state(ProcessStatus::Running).await;
         Ok(())
     }
 
