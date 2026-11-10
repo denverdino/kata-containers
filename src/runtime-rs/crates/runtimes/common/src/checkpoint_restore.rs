@@ -86,14 +86,15 @@ pub trait ContainerCheckpointRestore: Send + Sync {
         tasks: &mut [SandboxCheckpointTask],
         context: &CheckpointContext,
     ) -> Result<()>;
-    /// Pause the admitted task set, including reconciliation of partial freezes.
+    /// Retain the admitted task inventory and exit guards. Lower fidelities
+    /// freeze Guest tasks; MEMORY relies on the subsequent native VM hold.
     async fn pause_checkpoint_tasks(
         &self,
         tasks: &[SandboxCheckpointTask],
         context: &CheckpointContext,
     ) -> Result<()>;
-    /// Restore the admitted running state and confirm every task. Retry safely
-    /// after a partial thaw or a lost reply.
+    /// Restore host Task state and IO after native execution is ready. Lower
+    /// fidelities also release their Guest workload barrier.
     async fn resume_checkpoint_tasks(
         &self,
         tasks: &[SandboxCheckpointTask],

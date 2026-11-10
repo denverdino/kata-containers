@@ -47,10 +47,11 @@ External filesystem requirements:
   requires the same source filesystem and inodes.
 - Open but unlinked files cannot be migrated by path. The destination must
   reject them rather than turning them into guest I/O errors.
-- The stock daemon remains private-storage-only for MEMORY. Mixed external and
-  regenerated resources require the exact executable to report
-  `snapshot-scoped-identity-v1`. The candidate carries a patch against official
-  v1.14.0 in Kata's virtiofsd asset build; its mixed profile is not qualified yet.
+- MEMORY requires the exact daemon executable to report
+  `snapshot-scoped-identity-v2`, including private-only storage. This profile
+  uses `--thread-pool-size=0`; queue disable waits for serial handlers, which
+  recheck enabled/ready state under the ring mutex before consuming requests.
+  The candidate carries the patch against official v1.14.0 in Kata's asset build.
 - ResourceManager passes a private control-directory FD to that existing daemon.
   Each held capture and restore publishes the resolved resource policy there.
   The control document remains outside the guest share and immutable payload.

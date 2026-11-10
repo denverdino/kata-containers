@@ -43,7 +43,7 @@ use crate::share_fs::{
 };
 
 const VIRTIOFSD_STOP_TIMEOUT: Duration = Duration::from_secs(5);
-const SCOPED_SNAPSHOT_CAPABILITY: &str = "snapshot-scoped-identity-v1";
+const SCOPED_SNAPSHOT_CAPABILITY: &str = "snapshot-scoped-identity-v2";
 
 #[derive(Debug, Clone)]
 pub struct ShareVirtioFsStandaloneConfig {
@@ -580,18 +580,22 @@ mod tests {
             (r#"{"type":"fs","features":[]}"#, Some(false)),
             (
                 r#"{"type":"fs","features":["snapshot-scoped-identity-v1"]}"#,
-                Some(true),
-            ),
-            (
-                r#"{"type":"fs","features":["snapshot-scoped-identity-v1-extra"]}"#,
                 Some(false),
             ),
             (
-                r#"{"type":"net","features":["snapshot-scoped-identity-v1"]}"#,
+                r#"{"type":"fs","features":["snapshot-scoped-identity-v2"]}"#,
+                Some(true),
+            ),
+            (
+                r#"{"type":"fs","features":["snapshot-scoped-identity-v2-extra"]}"#,
+                Some(false),
+            ),
+            (
+                r#"{"type":"net","features":["snapshot-scoped-identity-v2"]}"#,
                 None,
             ),
             (
-                r#"{"type":"fs","features":["snapshot-scoped-identity-v1",0]}"#,
+                r#"{"type":"fs","features":["snapshot-scoped-identity-v2",0]}"#,
                 None,
             ),
             (r#"{"type":"fs"}"#, None),

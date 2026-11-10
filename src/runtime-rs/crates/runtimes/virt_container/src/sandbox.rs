@@ -376,6 +376,16 @@ impl VirtSandbox {
     ) -> Result<()> {
         use common::snapshot::operation::{Fidelity, StoragePolicy};
         if plan.fidelity == Fidelity::Memory
+            && self.snapshot_backend().await == hypervisor::HYPERVISOR_NAME_CH
+        {
+            anyhow::ensure!(
+                self.resource_manager
+                    .preflight_scoped_snapshot(deadline)
+                    .await?,
+                "MEMORY requires virtiofsd scoped identity v2 and its serial queue barrier"
+            );
+        }
+        if plan.fidelity == Fidelity::Memory
             && plan.resources.iter().any(|resource| {
                 matches!(
                     resource.policy,
