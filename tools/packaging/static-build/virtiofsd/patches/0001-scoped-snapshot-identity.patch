@@ -53,6 +53,18 @@ index a35c9e3..dc07050 100644
  vhost-user-backend = "0.22"
  vhost = "0.16"
  virtio-bindings = "0.2.7"
+diff --git a/src/lib.rs b/src/lib.rs
+index e895224..ac4c5db 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -19,6 +19,7 @@ pub mod sandbox;
+ #[cfg(feature = "seccomp")]
+ pub mod seccomp;
+ pub mod server;
++mod snapshot_vring;
+ pub mod soft_idmap;
+ pub mod util;
+ pub mod vhost_user;
 diff --git a/src/main.rs b/src/main.rs
 index e92a742..2b8f69d 100644
 --- a/src/main.rs
@@ -1919,11 +1931,147 @@ index 08d05a2..08e846f 100644
          })
      } else {
          Err(io::Error::last_os_error())
+diff --git a/src/snapshot_vring.rs b/src/snapshot_vring.rs
+new file mode 100644
+index 0000000..d33ee0d
+--- /dev/null
++++ b/src/snapshot_vring.rs
+@@ -0,0 +1,124 @@
++// Copyright 2026 Kata Containers contributors.
++//
++// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
++
++//! Rescan available descriptors whenever a paused vhost-user queue is enabled.
++
++use crate::vhost_user::LoggedMemoryAtomic;
++use std::fs::File;
++use std::io;
++use std::os::fd::{FromRawFd, IntoRawFd};
++use vhost_user_backend::{VringMutex, VringStateGuard, VringStateMutGuard, VringT};
++use vmm_sys_util::event::EventNotifier;
++
++#[derive(Clone)]
++pub struct SnapshotVring(VringMutex<LoggedMemoryAtomic>);
++
++impl SnapshotVring {
++    // Called while holding the ring lock, before disable can acknowledge.
++    fn notify(state: &vhost_user_backend::VringState<LoggedMemoryAtomic>) {
++        if let Some(kick) = state.get_kick() {
++            let duplicate = kick.try_clone().expect("clone virtio-fs kick fd");
++            // SAFETY: the clone owns a new eventfd descriptor. Transfer that
++            // ownership to its notifier; the original consumer remains valid.
++            let notifier = unsafe { EventNotifier::from_raw_fd(duplicate.into_raw_fd()) };
++            if let Err(error) = notifier.notify() {
++                // A full eventfd is already readable and needs no extra kick.
++                if error.kind() != io::ErrorKind::WouldBlock {
++                    panic!("failed to rescan enabled virtio-fs queue: {}", error);
++                }
++            }
++        }
++    }
++}
++
++impl<'a> VringStateGuard<'a, LoggedMemoryAtomic> for SnapshotVring {
++    type G = <VringMutex<LoggedMemoryAtomic> as VringStateGuard<'a, LoggedMemoryAtomic>>::G;
++}
++impl<'a> VringStateMutGuard<'a, LoggedMemoryAtomic> for SnapshotVring {
++    type G = <VringMutex<LoggedMemoryAtomic> as VringStateMutGuard<'a, LoggedMemoryAtomic>>::G;
++}
++impl VringT<LoggedMemoryAtomic> for SnapshotVring {
++    fn new(mem: LoggedMemoryAtomic, size: u16) -> std::result::Result<Self, virtio_queue::Error> {
++        Ok(Self(VringMutex::new(mem, size)?))
++    }
++    fn get_ref(&self) -> <Self as VringStateGuard<'_, LoggedMemoryAtomic>>::G {
++        self.0.get_ref()
++    }
++    fn get_mut(&self) -> <Self as VringStateMutGuard<'_, LoggedMemoryAtomic>>::G {
++        self.0.get_mut()
++    }
++    fn set_enabled(&self, enabled: bool) {
++        let mut state = self.0.get_mut();
++        state.set_enabled(enabled);
++        if enabled {
++            // Event counters are not part of a snapshot. Scan even if no new
++            // Guest kick arrives after resume, including on a fresh restore.
++            Self::notify(&state);
++        }
++    }
++    fn set_kick(&self, file: Option<File>) {
++        self.0.set_kick(file);
++        let state = self.0.get_ref();
++        if state.is_enabled() {
++            Self::notify(&state);
++        }
++    }
++    fn add_used(&self, desc_index: u16, len: u32) -> std::result::Result<(), virtio_queue::Error> {
++        self.0.add_used(desc_index, len)
++    }
++    fn signal_used_queue(&self) -> io::Result<()> {
++        self.0.signal_used_queue()
++    }
++    fn enable_notification(&self) -> std::result::Result<bool, virtio_queue::Error> {
++        self.0.enable_notification()
++    }
++    fn disable_notification(&self) -> std::result::Result<(), virtio_queue::Error> {
++        self.0.disable_notification()
++    }
++    fn needs_notification(&self) -> std::result::Result<bool, virtio_queue::Error> {
++        self.0.needs_notification()
++    }
++    fn set_queue_info(
++        &self,
++        desc_table: u64,
++        avail_ring: u64,
++        used_ring: u64,
++    ) -> std::result::Result<(), virtio_queue::Error> {
++        self.0.set_queue_info(desc_table, avail_ring, used_ring)
++    }
++    fn queue_next_avail(&self) -> u16 {
++        self.0.queue_next_avail()
++    }
++    fn set_queue_next_avail(&self, base: u16) {
++        self.0.set_queue_next_avail(base)
++    }
++    fn set_queue_next_used(&self, idx: u16) {
++        self.0.set_queue_next_used(idx)
++    }
++    fn queue_used_idx(&self) -> std::result::Result<u16, virtio_queue::Error> {
++        self.0.queue_used_idx()
++    }
++    fn set_queue_size(&self, num: u16) {
++        self.0.set_queue_size(num)
++    }
++    fn set_queue_event_idx(&self, enabled: bool) {
++        self.0.set_queue_event_idx(enabled)
++    }
++    fn set_queue_ready(&self, ready: bool) {
++        self.0.set_queue_ready(ready);
++        let state = self.0.get_ref();
++        if ready && state.is_enabled() {
++            Self::notify(&state);
++        }
++    }
++    fn read_kick(&self) -> io::Result<bool> {
++        self.0.read_kick()
++    }
++    fn set_call(&self, file: Option<File>) {
++        self.0.set_call(file)
++    }
++    fn set_err(&self, file: Option<File>) {
++        self.0.set_err(file)
++    }
++}
 diff --git a/src/vhost_user.rs b/src/vhost_user.rs
-index e1b5e1e..2ad2161 100644
+index e1b5e1e..c870708 100644
 --- a/src/vhost_user.rs
 +++ b/src/vhost_user.rs
-@@ -20,7 +20,7 @@ use virtio_bindings::bindings::virtio_config::*;
+@@ -15,12 +15,12 @@ use log::*;
+ use vhost::vhost_user::message::*;
+ use vhost::vhost_user::Backend;
+ use vhost_user_backend::bitmap::BitmapMmapRegion;
+-use vhost_user_backend::{VhostUserBackend, VringMutex, VringState, VringT};
++use vhost_user_backend::{VhostUserBackend, VringState, VringT};
+ use virtio_bindings::bindings::virtio_config::*;
  use virtio_bindings::bindings::virtio_ring::{
      VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC,
  };
@@ -1932,7 +2080,61 @@ index e1b5e1e..2ad2161 100644
  use vm_memory::{
      ByteValued, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryLoadGuard, GuestMemoryMmap, Le32,
  };
-@@ -342,6 +342,12 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
+@@ -29,14 +29,16 @@ use vmm_sys_util::event::{
+     new_event_consumer_and_notifier, EventConsumer, EventFlag, EventNotifier,
+ };
+ 
++use crate::snapshot_vring::SnapshotVring;
++
+ use crate::descriptor_utils::{Error as VufDescriptorError, Reader, Writer};
+ use crate::filesystem::{FileSystem, SerializableFileSystem};
+ use crate::server::Server;
+ use crate::util::other_io_error;
+ use crate::Error as VhostUserFsError;
+ 
+-type LoggedMemory = GuestMemoryMmap<BitmapMmapRegion>;
+-type LoggedMemoryAtomic = GuestMemoryAtomic<LoggedMemory>;
++pub(crate) type LoggedMemory = GuestMemoryMmap<BitmapMmapRegion>;
++pub(crate) type LoggedMemoryAtomic = GuestMemoryAtomic<LoggedMemory>;
+ 
+ const QUEUE_SIZE: usize = 32768;
+ // The spec allows for multiple request queues. We currently only support one.
+@@ -210,7 +212,7 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
+             .map_err(Error::ProcessQueue)
+     }
+ 
+-    fn process_queue_pool(&self, vring: VringMutex<LoggedMemoryAtomic>) -> Result<bool> {
++    fn process_queue_pool(&self, vring: SnapshotVring) -> Result<bool> {
+         let mut used_any = false;
+         let atomic_mem = match &self.mem {
+             Some(m) => m,
+@@ -285,11 +287,7 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
+         Ok(used_any)
+     }
+ 
+-    fn handle_event_pool(
+-        &self,
+-        device_event: u16,
+-        vrings: &[VringMutex<LoggedMemoryAtomic>],
+-    ) -> io::Result<()> {
++    fn handle_event_pool(&self, device_event: u16, vrings: &[SnapshotVring]) -> io::Result<()> {
+         let idx = match device_event {
+             HIPRIO_QUEUE_EVENT => {
+                 debug!("HIPRIO_QUEUE_EVENT");
+@@ -325,11 +323,7 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
+         Ok(())
+     }
+ 
+-    fn handle_event_serial(
+-        &self,
+-        device_event: u16,
+-        vrings: &[VringMutex<LoggedMemoryAtomic>],
+-    ) -> io::Result<()> {
++    fn handle_event_serial(&self, device_event: u16, vrings: &[SnapshotVring]) -> io::Result<()> {
+         let mut vring_state = match device_event {
+             HIPRIO_QUEUE_EVENT => {
+                 debug!("HIPRIO_QUEUE_EVENT");
+@@ -342,6 +336,12 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
              _ => return Err(Error::HandleEventUnknownEvent.into()),
          };
  
@@ -1945,7 +2147,25 @@ index e1b5e1e..2ad2161 100644
          if self.event_idx {
              // vm-virtio's Queue implementation only checks avail_index
              // once, so to properly support EVENT_IDX we need to keep
-@@ -706,3 +712,46 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
+@@ -451,7 +451,7 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserBa
+     for VhostUserFsBackend<F>
+ {
+     type Bitmap = BitmapMmapRegion;
+-    type Vring = VringMutex<LoggedMemoryAtomic>;
++    type Vring = SnapshotVring;
+ 
+     fn num_queues(&self) -> usize {
+         NUM_QUEUES
+@@ -566,7 +566,7 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserBa
+         &self,
+         device_event: u16,
+         evset: EventSet,
+-        vrings: &[VringMutex<LoggedMemoryAtomic>],
++        vrings: &[SnapshotVring],
+         _thread_id: usize,
+     ) -> io::Result<()> {
+         if evset != EventSet::IN {
+@@ -706,3 +706,138 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
              .map_err(|_| other_io_error("Failed to join the migration thread"))?
      }
  }
@@ -1957,6 +2177,98 @@ index e1b5e1e..2ad2161 100644
 +    use vm_memory::GuestAddress;
 +
 +    #[test]
++    fn serial_queue_resumes_pending_request_without_guest_kick() {
++        use crate::fuse::{InHeader, OutHeader};
++        use std::os::fd::{FromRawFd, IntoRawFd};
++        use vm_memory::{Bytes, GuestAddressSpace};
++
++        fn queue(memory: LoggedMemoryAtomic, event_idx: bool) -> (SnapshotVring, EventNotifier) {
++            let vring = SnapshotVring::new(memory, 256).unwrap();
++            vring.set_queue_size(256);
++            vring.set_queue_info(0x1000, 0x2000, 0x3000).unwrap();
++            vring.set_queue_event_idx(event_idx);
++            vring.set_queue_ready(true);
++            let (kick, notifier) = new_event_consumer_and_notifier(EventFlag::NONBLOCK).unwrap();
++            // SAFETY: ownership of the new kick descriptor is moved into File.
++            vring.set_kick(Some(unsafe { File::from_raw_fd(kick.into_raw_fd()) }));
++            (vring, notifier)
++        }
++        for fresh_restore in [false, true] {
++            for event_idx in [false, true] {
++                for event in [HIPRIO_QUEUE_EVENT, REQ_QUEUE_EVENT] {
++                    let mut thread =
++                        VhostUserFsThread::new(PassthroughFs::new(Config::default()).unwrap(), 0)
++                            .unwrap();
++                    let memory = LoggedMemoryAtomic::new(
++                        LoggedMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap(),
++                    );
++                    thread.mem = Some(memory.clone());
++                    thread.event_idx = event_idx;
++                    let mut vrings = vec![
++                        SnapshotVring::new(memory.clone(), 256).unwrap(),
++                        SnapshotVring::new(memory.clone(), 256).unwrap(),
++                    ];
++                    let (vring, notifier) = queue(memory.clone(), event_idx);
++                    vrings[event as usize] = vring;
++                    let vring = &vrings[event as usize];
++                    vring.set_enabled(true);
++                    match vring.read_kick() {
++                        Ok(true) => {}
++                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
++                        other => panic!("unexpected initial queue kick: {:?}", other),
++                    }
++
++                    let mem = memory.memory();
++                    mem.write_obj(
++                        InHeader {
++                            len: 40,
++                            opcode: u32::MAX,
++                            unique: 42,
++                            nodeid: 1,
++                            ..Default::default()
++                        },
++                        GuestAddress(0x4000),
++                    )
++                    .unwrap();
++                    for (base, addr, len, flags, next) in [
++                        (0x1000, 0x4000u64, 40u32, 1u16, 1u16),
++                        (0x1010, 0x5000u64, 16u32, 2u16, 0u16),
++                    ] {
++                        mem.write_obj(addr, GuestAddress(base)).unwrap();
++                        mem.write_obj(len, GuestAddress(base + 8)).unwrap();
++                        mem.write_obj(flags, GuestAddress(base + 12)).unwrap();
++                        mem.write_obj(next, GuestAddress(base + 14)).unwrap();
++                    }
++                    mem.write_obj(1u16, GuestAddress(0x2002)).unwrap();
++                    mem.write_obj(0u16, GuestAddress(0x2004)).unwrap();
++                    notifier.notify().unwrap();
++                    // The event loop consumed the Guest kick before disable wins.
++                    assert!(vring.read_kick().unwrap());
++                    vring.set_enabled(false);
++                    thread.handle_event_serial(event, &vrings).unwrap();
++                    assert_eq!(mem.read_obj::<u16>(GuestAddress(0x3002)).unwrap(), 0);
++
++                    if fresh_restore {
++                        // A restored VM receives a new eventfd with no saved counter.
++                        vrings[event as usize] = queue(memory.clone(), event_idx).0;
++                    }
++                    let vring = &vrings[event as usize];
++                    vring.set_enabled(true);
++                    assert!(
++                        vring.read_kick().unwrap(),
++                        "resume must schedule pending descriptors"
++                    );
++                    thread.handle_event_serial(event, &vrings).unwrap();
++                    assert_eq!(mem.read_obj::<u16>(GuestAddress(0x3002)).unwrap(), 1);
++                    let reply = mem.read_obj::<OutHeader>(GuestAddress(0x5000)).unwrap();
++                    assert_eq!(reply.unique, 42);
++                    assert_eq!(reply.error, -libc::ENOSYS);
++                }
++            }
++        }
++    }
++
++    #[test]
 +    fn late_serial_kick_cannot_access_a_disabled_queue() {
 +        let mut thread =
 +            VhostUserFsThread::new(PassthroughFs::new(Config::default()).unwrap(), 0).unwrap();
@@ -1964,8 +2276,8 @@ index e1b5e1e..2ad2161 100644
 +            LoggedMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
 +        );
 +        let vrings = vec![
-+            VringMutex::new(memory.clone(), 256).unwrap(),
-+            VringMutex::new(memory, 256).unwrap(),
++            SnapshotVring::new(memory.clone(), 256).unwrap(),
++            SnapshotVring::new(memory, 256).unwrap(),
 +        ];
 +        for event_idx in [false, true] {
 +            thread.event_idx = event_idx;

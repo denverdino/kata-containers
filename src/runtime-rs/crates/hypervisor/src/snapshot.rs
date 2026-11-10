@@ -6,9 +6,10 @@ use std::{fs::File, sync::Arc, time::Instant};
 use anyhow::Result;
 use async_trait::async_trait;
 
-/// Native operations below the Sandbox transaction. The hold stops vCPUs and
-/// device writers; the caller owns the private artifact directory and joins
-/// storage jobs before release. Native formats remain in each backend.
+/// Native operations below the Sandbox transaction. Capture holds vCPUs and
+/// device writers; load keeps vCPUs paused after binding host resources, while
+/// restored devices may finish pending IO. The caller owns the artifact
+/// directory and joins storage jobs before release. Formats remain backend-local.
 #[async_trait]
 pub trait SnapshotHypervisor: Send + Sync {
     async fn validate_snapshot(&self, generation: u64, deadline: Instant) -> Result<()>;
