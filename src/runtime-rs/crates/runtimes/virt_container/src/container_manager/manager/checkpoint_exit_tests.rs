@@ -400,6 +400,10 @@ async fn checkpoint_retired_source_wait_does_not_report_exit_after_vm_exit() {
         .retire_checkpoint(Instant::now() + Duration::from_secs(2))
         .await
         .unwrap();
+    assert_eq!(
+        fixture.manager.state_process(&fixture.process).await.unwrap().status,
+        common::types::ProcessStatus::Paused,
+    );
     fixture.sandbox.vmm_exit_confirmed().cancel();
     let mut wait = Box::pin(fixture.manager.wait_process(&fixture.process));
     std::future::poll_fn(|cx| {

@@ -1044,8 +1044,14 @@ impl Container {
     }
 
     pub(super) async fn retire_checkpoint(&self, deadline: tokio::time::Instant) -> Result<()> {
-        let inner = tokio::time::timeout_at(deadline, self.inner.read()).await?;
-        inner.init_process.retire_snapshot(deadline).await
+        let mut inner = tokio::time::timeout_at(deadline, self.inner.write()).await?;
+        inner.init_process.retire_snapshot(deadline).await?;
+        if inner.init_process.get_status().await == ProcessStatus::Running {
+            // Retain the retired logical task without reporting a fabricated
+            // exit or leaving it apparently runnable.
+            inner.set_state(ProcessStatus::Paused).await;
+        }
+        Ok(())
     }
 
     pub async fn resume(&self) -> Result<()> {
