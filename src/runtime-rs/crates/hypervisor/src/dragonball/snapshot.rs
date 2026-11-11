@@ -71,10 +71,12 @@ impl crate::snapshot::SnapshotHypervisor for Dragonball {
         generation: u64,
         deadline: Instant,
         directory: std::sync::Arc<std::fs::File>,
+        persistence: crate::snapshot::SnapshotPersistence,
     ) -> Result<()> {
         self.snapshot_operation(deadline, move |inner| {
             let parent = inner.snapshot_parent.clone();
             let mut files = native_files(&directory, true)?;
+            files.sync_memory = persistence == crate::snapshot::SnapshotPersistence::Durable;
             if parent.as_ref().is_some_and(|parent| parent.can_extend()) {
                 files.memory_mode = dragonball::snapshot::capture::MemorySnapshotMode::Delta;
             }
@@ -91,7 +93,7 @@ impl crate::snapshot::SnapshotHypervisor for Dragonball {
                     .export_held_snapshot(generation, deadline, files.clone())?;
                 state = super::memory::state(&files.state)?;
             }
-            super::memory::seal(&directory, &state, parent.as_deref(), deadline)?;
+            super::memory::seal(&directory, &state, parent.as_deref(), deadline, persistence)?;
             directory
                 .sync_all()
                 .context("sync native snapshot directory")

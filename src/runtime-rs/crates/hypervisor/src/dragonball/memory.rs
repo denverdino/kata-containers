@@ -229,6 +229,7 @@ pub(super) fn seal(
     state: &MicrovmState,
     parent: Option<&MemoryParent>,
     deadline: Instant,
+    persistence: crate::snapshot::SnapshotPersistence,
 ) -> Result<()> {
     check_deadline(deadline)?;
     let index = index(state, parent)?;
@@ -291,7 +292,7 @@ pub(super) fn seal(
                 let copied = unsafe { File::from_raw_fd(fd) };
                 sparse_copy(source, &copied, source.metadata()?.len(), deadline)?;
                 copied.set_permissions(std::fs::Permissions::from_mode(0o400))?;
-                copied.sync_all()?;
+                persistence.sync_payload(&copied)?;
             } else {
                 let linked = open(directory, name)?;
                 use std::os::unix::fs::MetadataExt;
@@ -300,12 +301,13 @@ pub(super) fn seal(
                         == (linked.metadata()?.dev(), linked.metadata()?.ino()),
                     "ancestor RAM binding changed"
                 );
+                persistence.sync_payload(&linked)?;
             }
         }
     }
     let memory = open(directory, "memory.bin")?;
     memory.set_permissions(std::fs::Permissions::from_mode(0o400))?;
-    memory.sync_all()?;
+    persistence.sync_payload(&memory)?;
     let fd = unsafe {
         libc::openat(
             directory.as_raw_fd(),
@@ -621,6 +623,7 @@ mod tests {
                 &state,
                 parent.as_ref(),
                 Instant::now() + Duration::from_secs(30),
+                crate::snapshot::SnapshotPersistence::Durable,
             )
             .unwrap();
             if depth < MAX_LAYERS {
@@ -738,7 +741,14 @@ mod tests {
                 size: 16384,
             }],
         });
-        seal(&base_directory, &state, None, limit()).unwrap();
+        seal(
+            &base_directory,
+            &state,
+            None,
+            limit(),
+            crate::snapshot::SnapshotPersistence::NodeCache,
+        )
+        .unwrap();
         let parent = MemoryParent::load(base_directory.clone(), &state, 16384).unwrap();
         let base = open(&base_directory, "memory.bin").unwrap();
         let (delta_path, directory) = make("delta");
@@ -755,7 +765,14 @@ mod tests {
                 length: 4096,
             }],
         });
-        seal(&directory, &state, Some(&parent), limit()).unwrap();
+        seal(
+            &directory,
+            &state,
+            Some(&parent),
+            limit(),
+            crate::snapshot::SnapshotPersistence::Durable,
+        )
+        .unwrap();
         assert_eq!(
             base.metadata().unwrap().ino(),
             open(&directory, "memory-parent-0.bin")

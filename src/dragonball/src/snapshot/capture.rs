@@ -74,6 +74,8 @@ pub struct SnapshotFiles {
     pub memory: Arc<File>,
     /// Explicit memory export/restore contract, independent of file names.
     pub memory_mode: MemorySnapshotMode,
+    /// Persist memory output before returning; cache callers enforce boot scope.
+    pub sync_memory: bool,
     /// Ordered overrides of `memory`, used only for layered restore.
     pub memory_layers: Vec<MemoryLayer>,
     /// Checked replacements for explicitly reserved slots; never serialized into VM state.
@@ -94,6 +96,7 @@ impl SnapshotFiles {
             state: Arc::new(state),
             memory: Arc::new(memory),
             memory_mode: MemorySnapshotMode::Complete,
+            sync_memory: true,
             memory_layers: Vec::new(),
             block_bindings: Vec::new(),
             #[cfg(feature = "virtio-pmem")]
@@ -112,6 +115,7 @@ impl PartialEq for SnapshotFiles {
         }
         Arc::ptr_eq(&self.state, &other.state)
             && Arc::ptr_eq(&self.memory, &other.memory)
+            && self.sync_memory == other.sync_memory
             && self.memory_mode == other.memory_mode
             && self.memory_layers.len() == other.memory_layers.len()
             && self

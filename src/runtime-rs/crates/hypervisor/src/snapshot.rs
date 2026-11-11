@@ -6,6 +6,43 @@ use std::{fs::File, sync::Arc, time::Instant};
 use anyhow::Result;
 use async_trait::async_trait;
 
+/// Whether capture completion also guarantees local payload persistence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SnapshotPersistence {
+    /// Synchronize native payloads before acknowledging capture.
+    #[default]
+    Durable,
+    /// Finish writes into a local cache admitted only during this host boot.
+    NodeCache,
+}
+
+impl SnapshotPersistence {
+    pub fn sync_payload(self, file: &File) -> Result<()> {
+        if self == Self::Durable {
+            file.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
+pub fn host_boot_id() -> Result<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let id = id.trim();
+    anyhow::ensure!(
+        id.len() == 36
+            && id
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| if [8, 13, 18, 23].contains(&i) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }),
+        "invalid host boot identity"
+    );
+    Ok(id.to_owned())
+}
+
 /// Native operations below the Sandbox transaction. Capture holds vCPUs and
 /// device writers; load keeps vCPUs paused after binding host resources, while
 /// restored devices may finish pending IO. The caller owns the artifact
@@ -21,6 +58,7 @@ pub trait SnapshotHypervisor: Send + Sync {
         generation: u64,
         deadline: Instant,
         directory: Arc<File>,
+        persistence: SnapshotPersistence,
     ) -> Result<()>;
     async fn load_snapshot(
         &self,
@@ -74,4 +112,16 @@ pub fn open_native_file(directory: &File, name: &str) -> Result<File> {
         "native artifact is not privately controlled"
     );
     Ok(file)
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    #[test]
+    fn durable_capture_propagates_sync_error() {
+        let file = File::open("/dev/null").unwrap();
+        assert_eq!(SnapshotPersistence::default(), SnapshotPersistence::Durable);
+        assert!(SnapshotPersistence::Durable.sync_payload(&file).is_err());
+        assert!(SnapshotPersistence::NodeCache.sync_payload(&file).is_ok());
+    }
 }

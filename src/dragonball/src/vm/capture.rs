@@ -485,6 +485,7 @@ impl Vm {
                         &self.vm_fd,
                         generation,
                         &files.memory,
+                        files.sync_memory,
                         deadline,
                     )?);
                 }
@@ -493,6 +494,7 @@ impl Vm {
                         &self.vm_fd,
                         generation,
                         &files.memory,
+                        files.sync_memory,
                         deadline,
                     )?;
                     // Fragmented or mostly rewritten memory is cheaper and
@@ -504,6 +506,7 @@ impl Vm {
                             &self.vm_fd,
                             generation,
                             &files.memory,
+                            files.sync_memory,
                             deadline,
                         )?);
                     } else {
@@ -534,7 +537,9 @@ impl Vm {
             let state_time = state_started.elapsed();
             let sync_started = Instant::now();
             check_deadline(deadline)?;
-            files.memory.sync_all()?;
+            if files.sync_memory {
+                files.memory.sync_all()?;
+            }
             let memory_sync_time = sync_started.elapsed();
             check_deadline(deadline)?;
             let state_sync_started = Instant::now();

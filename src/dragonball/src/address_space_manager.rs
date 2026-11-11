@@ -1516,6 +1516,7 @@ impl AddressSpaceMgr {
         vmfd: &VmFd,
         generation: u64,
         file: &File,
+        sync_memory: bool,
         deadline: std::time::Instant,
     ) -> Result<GuestMemoryState> {
         use crate::snapshot::capture::check_deadline;
@@ -1540,7 +1541,7 @@ impl AddressSpaceMgr {
         let mut writeback_from = 0u64;
         let mut writeback_bytes = 0u64;
         let mut writeback_calls = 0u64;
-        let mut writeback_supported = true;
+        let mut writeback_supported = sync_memory;
         let mut copied_bytes = 0u64;
         let mut written_bytes = 0u64;
         let mut write_calls = 0u64;
@@ -1731,6 +1732,7 @@ impl AddressSpaceMgr {
         vmfd: &VmFd,
         generation: u64,
         file: &File,
+        sync_memory: bool,
         deadline: std::time::Instant,
     ) -> Result<(GuestMemoryState, crate::snapshot::memory::MemoryDelta)> {
         use crate::snapshot::capture::check_deadline;
@@ -1750,7 +1752,7 @@ impl AddressSpaceMgr {
         let mut regions = Vec::new();
         let mut buffer = vec![0u8; 1024 * 1024];
         let mut writeback_from = 0u64;
-        let mut writeback_supported = true;
+        let mut writeback_supported = sync_memory;
         let mut copied_bytes = 0u64;
         #[cfg(feature = "virtio-balloon")]
         let mut proven_zero_bytes = 0u64;
@@ -3567,7 +3569,7 @@ mod tests {
             let before = usage();
             let started = Instant::now();
             let (saved, delta) = memory
-                .save_held_memory_delta(&vm, 1, &data, started + Duration::from_secs(30))
+                .save_held_memory_delta(&vm, 1, &data, true, started + Duration::from_secs(30))
                 .unwrap();
             let elapsed = started.elapsed();
             let after = usage();

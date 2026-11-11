@@ -254,6 +254,7 @@ struct Manifest {
     sandbox_id: String,
     backend: String,
     generation: u64,
+    cache_boot_id: Option<String>,
     config: serde_json::Value,
     plan: StoragePlan,
     tasks: Vec<SavedTask>,
@@ -343,9 +344,17 @@ impl Manifest {
         );
         let mut manifest: Self = serde_json::from_slice(&data)?;
         ensure!(
-            manifest.version == 2 && manifest.generation > 0,
+            manifest.version == 3 && manifest.generation > 0,
             "invalid MEMORY version or generation"
         );
+        if !transferred_snapshot {
+            if let Some(boot) = &manifest.cache_boot_id {
+                ensure!(
+                    *boot == hypervisor::snapshot::host_boot_id()?,
+                    "local MEMORY cache belongs to another host boot"
+                );
+            }
+        }
         require_profile(&manifest.plan, manifest.tasks.len())?;
         let native = open_child(&root.handle, "native", true)?;
         let names = super::artifact::directory_files(&native, true)?;
@@ -537,6 +546,11 @@ impl SandboxCheckpointRestore for KataSnapshot {
         req: &CheckpointSandboxRequest,
         context: &CheckpointContext,
     ) -> Result<()> {
+        let options = common::snapshot::SnapshotOptions::parse(&req.options)?;
+        ensure!(
+            options.cache_boot_id.is_none() || context.operation.plan.fidelity == Fidelity::Memory,
+            "node-cache persistence requires MEMORY capture"
+        );
         require_profile(&context.operation.plan, req.tasks.len())?;
         self.sandbox
             .validate_snapshot_resource_policies(&context.operation.plan, context.deadline)
@@ -586,7 +600,8 @@ impl SandboxCheckpointRestore for KataSnapshot {
                 .await?;
         }
         let manifest = Manifest {
-            version: 2,
+            version: 3,
+            cache_boot_id: options.cache_boot_id,
             sandbox_id: req.sandbox_id.clone(),
             backend: self.sandbox.snapshot_backend().await,
             generation: context.operation.sequence,
@@ -690,6 +705,11 @@ impl SandboxCheckpointRestore for KataSnapshot {
         let operation_id = context.operation.identity.operation_id.clone();
         let sandbox_id = context.operation.identity.sandbox_id.clone();
         let generation = session.manifest.generation;
+        let persistence = if session.manifest.cache_boot_id.is_some() {
+            hypervisor::snapshot::SnapshotPersistence::NodeCache
+        } else {
+            hypervisor::snapshot::SnapshotPersistence::Durable
+        };
         let storage_job = tokio::task::spawn_blocking(move || {
             let started = std::time::Instant::now();
             let captured = bound.capture(&output, fidelity, deadline);
@@ -708,7 +728,7 @@ impl SandboxCheckpointRestore for KataSnapshot {
             let native_job = async {
                 let started = std::time::Instant::now();
                 let captured = native_control
-                    .save_snapshot(generation, deadline, native_directory.clone())
+                    .save_snapshot(generation, deadline, native_directory.clone(), persistence)
                     .await;
                 info!(sl!(), "sandbox snapshot phase";
                     "operation_id" => context.operation.identity.operation_id.as_str(),
@@ -907,6 +927,7 @@ impl SandboxCheckpointRestore for KataSnapshot {
             )?;
             Manifest {
                 version: 1,
+                cache_boot_id: None,
                 sandbox_id: req.sandbox_config.sandbox_id.clone(),
                 backend: self.sandbox.snapshot_backend().await,
                 generation: context.operation.sequence,
@@ -1269,5 +1290,49 @@ mod tests {
                 assert!(saved.validate_request(&task, &spec).is_err());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_boot_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn checkpoint_cache_boot_precedes_resource_admission() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let manifest = Manifest {
+            version: 3,
+            sandbox_id: "actor".into(),
+            backend: "dragonball".into(),
+            generation: 1,
+            cache_boot_id: Some("another-boot".into()),
+            config: serde_json::Value::Null,
+            plan: StoragePlan {
+                version: 1,
+                activation_id: "activation".into(),
+                fidelity: Fidelity::Memory,
+                resources: vec![],
+            },
+            tasks: vec![],
+            device_ids: vec![],
+            assets: vec![],
+            native_files: Default::default(),
+        };
+        fs::write(
+            directory.path().join("memory.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let root = SnapshotSource::open(directory.path(), false).unwrap();
+        let error = Manifest::load(&root).unwrap_err();
+        assert!(error.to_string().contains("another host boot"), "{:#}", error);
+        // Complete transfer establishes independent local admission. Continue
+        // to resource validation rather than rejecting the capture's old boot.
+        assert!(Manifest::load_admitted(&root, true, None)
+            .unwrap_err()
+            .to_string()
+            .contains("snapshot task or resource inventory"));
     }
 }

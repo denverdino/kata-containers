@@ -26,6 +26,8 @@ pub const OPERATION_ID_OPTION: &str = "io.katacontainers.sandbox.snapshot.operat
 pub const STORAGE_PLAN_OPTION: &str = "io.katacontainers.sandbox.snapshot.storage-plan";
 pub const ADMISSION_OPTION: &str = "io.katacontainers.sandbox.snapshot.admission";
 pub const ASSET_DIGESTS_OPTION: &str = "io.katacontainers.sandbox.snapshot.asset-digests";
+pub const PERSISTENCE_OPTION: &str = "io.katacontainers.sandbox.snapshot.persistence";
+pub const BOOT_ID_OPTION: &str = "io.katacontainers.sandbox.snapshot.boot-id";
 pub const SUPPORTED_STATUS: &str = "io.katacontainers.sandbox.snapshot.supported";
 const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_OPERATION_TIMEOUT: Duration = Duration::from_secs(300);
@@ -62,6 +64,7 @@ pub enum RestoreStage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotOptions {
     pub intent: SnapshotIntent,
+    pub cache_boot_id: Option<String>,
     pub operation_id: Option<String>,
     pub storage_plan: Option<String>,
     pub asset_digests: Option<HashMap<String, String>>,
@@ -157,12 +160,34 @@ impl SnapshotOptions {
         validate_options(
             options,
             &[
+                PERSISTENCE_OPTION,
+                BOOT_ID_OPTION,
                 INTENT_OPTION,
                 OPERATION_ID_OPTION,
                 STORAGE_PLAN_OPTION,
                 ASSET_DIGESTS_OPTION,
             ],
         )?;
+        let cache_boot_id = match options.get(PERSISTENCE_OPTION).map(String::as_str) {
+            None | Some("durable") => {
+                if options.contains_key(BOOT_ID_OPTION) {
+                    return Err(invalid("durable capture cannot specify a cache boot ID"));
+                }
+                None
+            }
+            Some("node-cache") => {
+                let boot = options
+                    .get(BOOT_ID_OPTION)
+                    .ok_or_else(|| invalid("node-cache capture requires boot-id"))?;
+                if *boot != hypervisor::snapshot::host_boot_id()? {
+                    return Err(invalid(
+                        "node-cache capture belongs to a different host boot",
+                    ));
+                }
+                Some(boot.clone())
+            }
+            _ => return Err(invalid("unknown capture persistence")),
+        };
         let intent = match options.get(INTENT_OPTION).map(String::as_str) {
             None | Some("checkpoint") => SnapshotIntent::Checkpoint,
             Some("suspend") => SnapshotIntent::Suspend,
@@ -175,6 +200,7 @@ impl SnapshotOptions {
         }
         Ok(Self {
             intent,
+            cache_boot_id,
             operation_id,
             storage_plan,
             asset_digests: asset_digests(options)?,
@@ -478,5 +504,38 @@ mod tests {
             operation_deadline(admitted, i64::MAX).unwrap(),
             admitted + MAX_OPERATION_TIMEOUT
         );
+    }
+}
+
+#[cfg(test)]
+mod cache_persistence_tests {
+    use super::*;
+
+    #[test]
+    fn cache_capture_requires_current_boot() {
+        let boot = hypervisor::snapshot::host_boot_id().unwrap();
+        let mut options = HashMap::new();
+        assert!(SnapshotOptions::parse(&options)
+            .unwrap()
+            .cache_boot_id
+            .is_none());
+        options.insert(PERSISTENCE_OPTION.into(), "node-cache".into());
+        assert!(SnapshotOptions::parse(&options).is_err());
+        options.insert(BOOT_ID_OPTION.into(), "previous-boot".into());
+        assert!(SnapshotOptions::parse(&options).is_err());
+        options.insert(BOOT_ID_OPTION.into(), boot.clone());
+        assert_eq!(
+            SnapshotOptions::parse(&options).unwrap().cache_boot_id,
+            Some(boot)
+        );
+        options.insert(PERSISTENCE_OPTION.into(), "durable".into());
+        assert!(SnapshotOptions::parse(&options).is_err());
+        options.remove(BOOT_ID_OPTION);
+        assert!(SnapshotOptions::parse(&options)
+            .unwrap()
+            .cache_boot_id
+            .is_none());
+        options.insert(PERSISTENCE_OPTION.into(), "unknown".into());
+        assert!(SnapshotOptions::parse(&options).is_err());
     }
 }

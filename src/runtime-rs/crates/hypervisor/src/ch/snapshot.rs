@@ -55,7 +55,7 @@ enum Operation {
     Validate(u64),
     Hold(u64),
     VerifyHeld(u64),
-    Save(u64, Arc<File>),
+    Save(u64, Arc<File>, crate::snapshot::SnapshotPersistence),
     Load(u64, Arc<File>, Arc<File>),
     Resume(u64),
     Release,
@@ -84,10 +84,14 @@ impl SnapshotHypervisor for CloudHypervisor {
         generation: u64,
         deadline: Instant,
         directory: Arc<File>,
+        persistence: crate::snapshot::SnapshotPersistence,
     ) -> Result<()> {
-        self.native_operation(Operation::Save(generation, directory), deadline)
-            .await
-            .map(|_| ())
+        self.native_operation(
+            Operation::Save(generation, directory, persistence),
+            deadline,
+        )
+        .await
+        .map(|_| ())
     }
     async fn load_snapshot(
         &self,
@@ -253,7 +257,7 @@ impl CloudHypervisorInner {
                     "Cloud Hypervisor snapshot is not held"
                 );
             }
-            Operation::Save(generation, directory) => {
+            Operation::Save(generation, directory, persistence) => {
                 self.require_generation(generation)?;
                 ensure!(
                     self.snapshot.phase == Phase::Held,
@@ -286,7 +290,11 @@ impl CloudHypervisorInner {
                         .map_err(|_| anyhow::anyhow!("non-UTF8 native artifact"))?;
                     let file = open_child(&directory, &name)?;
                     file.set_permissions(fs::Permissions::from_mode(0o600))?;
-                    file.sync_all()?;
+                    if name == "memory-ranges" {
+                        persistence.sync_payload(&file)?;
+                    } else {
+                        file.sync_all()?;
+                    }
                 }
                 directory.sync_all()?;
                 ensure!(
