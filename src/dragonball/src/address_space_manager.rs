@@ -1516,7 +1516,6 @@ impl AddressSpaceMgr {
         vmfd: &VmFd,
         generation: u64,
         file: &File,
-        sync_memory: bool,
         deadline: std::time::Instant,
     ) -> Result<GuestMemoryState> {
         use crate::snapshot::capture::check_deadline;
@@ -1541,7 +1540,7 @@ impl AddressSpaceMgr {
         let mut writeback_from = 0u64;
         let mut writeback_bytes = 0u64;
         let mut writeback_calls = 0u64;
-        let mut writeback_supported = sync_memory;
+        let mut writeback_supported = true;
         let mut copied_bytes = 0u64;
         let mut written_bytes = 0u64;
         let mut write_calls = 0u64;
@@ -1676,8 +1675,8 @@ impl AddressSpaceMgr {
                             .map_err(|_| AddressManagerError::InvalidOperation)?;
                         // Queue data writeback while later RAM ranges are copied.
                         // SAFETY: file is an owned regular output and the range
-                        // covers only its packed snapshot offsets. The final
-                        // memory/state fsync remains the durability boundary.
+                        // covers only its packed snapshot offsets. The caller
+                        // applies the capture persistence policy.
                         let result = unsafe {
                             libc::sync_file_range(
                                 file.as_raw_fd(),
@@ -1690,7 +1689,7 @@ impl AddressSpaceMgr {
                             let error = std::io::Error::last_os_error();
                             match error.raw_os_error() {
                                 Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL) => {
-                                    warn!("Snapshot writeback is unavailable; final fsync remains required: {error}");
+                                    warn!("Snapshot writeback is unavailable: {error}");
                                     writeback_supported = false;
                                 }
                                 _ => return Err(AddressManagerError::SnapshotFile(error)),
@@ -1732,7 +1731,6 @@ impl AddressSpaceMgr {
         vmfd: &VmFd,
         generation: u64,
         file: &File,
-        sync_memory: bool,
         deadline: std::time::Instant,
     ) -> Result<(GuestMemoryState, crate::snapshot::memory::MemoryDelta)> {
         use crate::snapshot::capture::check_deadline;
@@ -1752,7 +1750,7 @@ impl AddressSpaceMgr {
         let mut regions = Vec::new();
         let mut buffer = vec![0u8; 1024 * 1024];
         let mut writeback_from = 0u64;
-        let mut writeback_supported = sync_memory;
+        let mut writeback_supported = true;
         let mut copied_bytes = 0u64;
         #[cfg(feature = "virtio-balloon")]
         let mut proven_zero_bytes = 0u64;
@@ -1841,7 +1839,7 @@ impl AddressSpaceMgr {
                     }
                     if writeback_supported && delta.data_bytes - writeback_from >= 4 * 1024 * 1024 {
                         // Queue compact DATA while subsequent dirty pages are read;
-                        // the VM exporter still fsyncs both files before success.
+                        // the caller applies the capture persistence policy.
                         let result = unsafe {
                             libc::sync_file_range(
                                 file.as_raw_fd(),
@@ -3569,7 +3567,7 @@ mod tests {
             let before = usage();
             let started = Instant::now();
             let (saved, delta) = memory
-                .save_held_memory_delta(&vm, 1, &data, true, started + Duration::from_secs(30))
+                .save_held_memory_delta(&vm, 1, &data, started + Duration::from_secs(30))
                 .unwrap();
             let elapsed = started.elapsed();
             let after = usage();

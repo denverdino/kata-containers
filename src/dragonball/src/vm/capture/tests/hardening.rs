@@ -39,9 +39,9 @@ fn backend_expired_ram_export_keeps_output_and_dirty_history() {
         .as_file()
         .write_all_at(b"previous output", 0)
         .unwrap();
-    let result =
-        vm.address_space
-            .save_held_memory(&vm.vm_fd, 1, memory.as_file(), true, Instant::now());
+    let result = vm
+        .address_space
+        .save_held_memory(&vm.vm_fd, 1, memory.as_file(), Instant::now());
     if result.is_ok() {
         vm.vcpu_manager().unwrap().exit_all_vcpus().unwrap();
         panic!("expired export must fail");

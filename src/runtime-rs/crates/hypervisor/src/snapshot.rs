@@ -60,6 +60,11 @@ pub trait SnapshotHypervisor: Send + Sync {
         directory: Arc<File>,
         persistence: SnapshotPersistence,
     ) -> Result<()>;
+    /// Submit deferred payload writeback after metadata seals. Exporters that
+    /// already queued their ranges need no additional work.
+    async fn start_snapshot_writeback(&self, _generation: u64, _deadline: Instant) -> Result<()> {
+        Ok(())
+    }
     async fn load_snapshot(
         &self,
         generation: u64,

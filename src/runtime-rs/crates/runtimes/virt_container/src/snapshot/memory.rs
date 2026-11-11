@@ -803,6 +803,8 @@ impl SandboxCheckpointRestore for KataSnapshot {
         );
         match disposition {
             SourceDisposition::Resume if !session.resumed => {
+                self.start_cache_writeback(context, &session.manifest)
+                    .await?;
                 self.sandbox
                     .snapshot_hypervisor()?
                     .resume_snapshot(session.manifest.generation, context.deadline.into_std())
@@ -813,6 +815,8 @@ impl SandboxCheckpointRestore for KataSnapshot {
             SourceDisposition::Release if !session.released => {
                 self.sandbox.snapshot_retire();
                 self.containers.retire_checkpoint_tasks(context).await?;
+                self.start_cache_writeback(context, &session.manifest)
+                    .await?;
                 self.sandbox.snapshot_release(context).await?;
                 session.released = true;
             }
@@ -1116,6 +1120,32 @@ impl SandboxCheckpointRestore for KataSnapshot {
     }
 }
 
+impl KataSnapshot {
+    async fn start_cache_writeback(
+        &self,
+        context: &CheckpointContext,
+        manifest: &Manifest,
+    ) -> Result<()> {
+        if manifest.cache_boot_id.is_none() {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let result = self
+            .sandbox
+            .snapshot_hypervisor()?
+            .start_snapshot_writeback(manifest.generation, context.deadline.into_std())
+            .await;
+        info!(sl!(), "sandbox snapshot phase";
+            "operation_id" => context.operation.identity.operation_id.as_str(),
+            "sandbox_id" => context.operation.identity.sandbox_id.as_str(),
+            "generation" => manifest.generation,
+            "phase" => "capture-writeback",
+            "duration_ms" => started.elapsed().as_secs_f64() * 1000.0,
+            "success" => result.is_ok());
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1327,7 +1357,11 @@ mod cache_boot_tests {
         .unwrap();
         let root = SnapshotSource::open(directory.path(), false).unwrap();
         let error = Manifest::load(&root).unwrap_err();
-        assert!(error.to_string().contains("another host boot"), "{:#}", error);
+        assert!(
+            error.to_string().contains("another host boot"),
+            "{:#}",
+            error
+        );
         // Complete transfer establishes independent local admission. Continue
         // to resource validation rather than rejecting the capture's old boot.
         assert!(Manifest::load_admitted(&root, true, None)

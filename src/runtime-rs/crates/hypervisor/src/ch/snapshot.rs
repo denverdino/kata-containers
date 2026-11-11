@@ -48,6 +48,7 @@ pub(super) struct SnapshotState {
     // The restore view refers to these descriptors through the shim's procfs.
     // Unknown outcomes retain all inputs until the VMM has been reaped.
     files: Vec<Arc<File>>,
+    // Cache output stays pinned until post-seal writeback is submitted.
     pending_output: Option<Arc<File>>,
 }
 
@@ -56,6 +57,7 @@ enum Operation {
     Hold(u64),
     VerifyHeld(u64),
     Save(u64, Arc<File>, crate::snapshot::SnapshotPersistence),
+    Writeback(u64),
     Load(u64, Arc<File>, Arc<File>),
     Resume(u64),
     Release,
@@ -92,6 +94,11 @@ impl SnapshotHypervisor for CloudHypervisor {
         )
         .await
         .map(|_| ())
+    }
+    async fn start_snapshot_writeback(&self, generation: u64, deadline: Instant) -> Result<()> {
+        self.native_operation(Operation::Writeback(generation), deadline)
+            .await
+            .map(|_| ())
     }
     async fn load_snapshot(
         &self,
@@ -301,7 +308,22 @@ impl CloudHypervisorInner {
                     matches!(self.snapshot_info(deadline).await?.state, State::Paused),
                     "Cloud Hypervisor left paused capture state"
                 );
-                self.snapshot.pending_output = None;
+                if persistence == crate::snapshot::SnapshotPersistence::Durable {
+                    self.snapshot.pending_output = None;
+                }
+            }
+            Operation::Writeback(generation) => {
+                // Replay after source exit has no native output owner. Submission
+                // is a cache optimization; source release retains its own checks.
+                if let Some(directory) = self.snapshot.pending_output.as_ref() {
+                    self.require_generation(generation)?;
+                    ensure!(
+                        self.snapshot.phase == Phase::Saved,
+                        "snapshot output is not saved"
+                    );
+                    start_memory_writeback(&open_child(directory, "memory-ranges")?)?;
+                    self.snapshot.pending_output = None;
+                }
             }
             Operation::Load(generation, directory, image) => {
                 self.snapshot_profile()?;
@@ -833,6 +855,18 @@ async fn wait_api(path: &Path, deadline: Instant) -> Result<std::os::unix::net::
     }
 }
 
+// Start RAM writeback before native release and host cleanup can wait for it.
+fn start_memory_writeback(file: &File) -> Result<()> {
+    if unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE) } != 0 {
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => {}
+            _ => return Err(error).context("start snapshot RAM writeback"),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -970,6 +1004,58 @@ mod tests {
                 accepted
             );
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_cache_writeback_retries_and_releases_failed_output() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let file = directory.path().join("memory-ranges");
+        fs::write(&file, b"complete RAM").unwrap();
+        let mut inner = CloudHypervisorInner::default();
+        inner.snapshot.generation = 1;
+        inner.snapshot.phase = Phase::Saved;
+        inner.snapshot.pending_output = Some(Arc::new(File::open(directory.path()).unwrap()));
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        assert!(inner
+            .native_operation(Operation::Writeback(2), deadline)
+            .await
+            .is_err());
+        assert!(inner.snapshot.pending_output.is_some());
+        inner
+            .native_operation(Operation::Writeback(1), deadline)
+            .await
+            .unwrap();
+        assert!(inner.snapshot.pending_output.is_none());
+        assert_eq!(inner.snapshot.phase, Phase::Saved);
+
+        // Native release may succeed before the outer host cleanup fails.
+        inner.snapshot.phase = Phase::Released;
+        inner
+            .native_operation(Operation::Writeback(1), deadline)
+            .await
+            .unwrap();
+        assert_eq!(inner.snapshot.phase, Phase::Released);
+
+        fs::remove_file(file).unwrap();
+        inner.snapshot.phase = Phase::Saved;
+        inner.snapshot.pending_output = Some(Arc::new(File::open(directory.path()).unwrap()));
+        assert!(inner
+            .native_operation(Operation::Writeback(1), deadline)
+            .await
+            .is_err());
+        assert!(inner.snapshot.pending_output.is_some());
+        // No VMM was started in this fixture; release must still clear the owner.
+        inner
+            .native_operation(Operation::Release, deadline)
+            .await
+            .unwrap();
+        assert_eq!(inner.snapshot.phase, Phase::Released);
+        assert!(inner.snapshot.pending_output.is_none());
+        inner
+            .native_operation(Operation::Writeback(1), deadline)
+            .await
+            .unwrap();
     }
 
     #[test]
