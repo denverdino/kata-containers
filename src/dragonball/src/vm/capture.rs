@@ -485,6 +485,7 @@ impl Vm {
                         &self.vm_fd,
                         generation,
                         &files.memory,
+                        files.sync_memory,
                         deadline,
                     )?);
                 }
@@ -493,6 +494,7 @@ impl Vm {
                         &self.vm_fd,
                         generation,
                         &files.memory,
+                        files.sync_memory,
                         deadline,
                     )?;
                     // Fragmented or mostly rewritten memory is cheaper and
@@ -504,6 +506,7 @@ impl Vm {
                             &self.vm_fd,
                             generation,
                             &files.memory,
+                            files.sync_memory,
                             deadline,
                         )?);
                     } else {

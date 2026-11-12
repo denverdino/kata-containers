@@ -1516,6 +1516,7 @@ impl AddressSpaceMgr {
         vmfd: &VmFd,
         generation: u64,
         file: &File,
+        writeback: bool,
         deadline: std::time::Instant,
     ) -> Result<GuestMemoryState> {
         const ZERO_PAGE: [u8; 4096] = [0; 4096];
@@ -1668,14 +1669,18 @@ impl AddressSpaceMgr {
                     zero_time += zero_started
                         .elapsed()
                         .saturating_sub(write_time - prior_write_time);
-                    if writeback_supported && written_bytes - writeback_bytes >= 4 * 1024 * 1024 {
+                    if writeback
+                        && writeback_supported
+                        && written_bytes - writeback_bytes >= 4 * 1024 * 1024
+                    {
                         let writeback_started = Instant::now();
                         let end = image_offset + start + length as u64;
                         let offset = i64::try_from(writeback_from)
                             .map_err(|_| AddressManagerError::InvalidOperation)?;
                         let length = i64::try_from(end - writeback_from)
                             .map_err(|_| AddressManagerError::InvalidOperation)?;
-                        // Queue data writeback while later RAM ranges are copied.
+                        // Durable captures queue writeback while later ranges are copied.
+                        // Node-cache captures leave scheduling to the kernel.
                         // SAFETY: file is an owned regular output and the range
                         // covers only its packed snapshot offsets. The caller
                         // applies the capture persistence policy.
@@ -1718,10 +1723,10 @@ impl AddressSpaceMgr {
         file.set_len(image_offset)
             .map_err(AddressManagerError::SnapshotFile)?;
         info!(
-            "Held RAM export phases: generation={} bitmap_us={} ranges_us={} copy_us={} zero_us={} write_us={} writeback_us={} total_us={} copied_bytes={} written_bytes={} write_calls={} zero_pages={} writeback_calls={} writeback_supported={}",
+            "Held RAM export phases: generation={} bitmap_us={} ranges_us={} copy_us={} zero_us={} write_us={} writeback_us={} total_us={} copied_bytes={} written_bytes={} write_calls={} zero_pages={} writeback_calls={} writeback_enabled={} writeback_supported={}",
             generation, bitmap_time.as_micros(), ranges_time.as_micros(), copy_time.as_micros(),
             zero_time.as_micros(), write_time.as_micros(), writeback_time.as_micros(), started.elapsed().as_micros(),
-            copied_bytes, written_bytes, write_calls, zero_pages, writeback_calls, writeback_supported
+            copied_bytes, written_bytes, write_calls, zero_pages, writeback_calls, writeback, writeback_supported
         );
         Ok(GuestMemoryState { regions })
     }
@@ -1733,6 +1738,7 @@ impl AddressSpaceMgr {
         vmfd: &VmFd,
         generation: u64,
         file: &File,
+        writeback: bool,
         deadline: std::time::Instant,
     ) -> Result<(GuestMemoryState, crate::snapshot::memory::MemoryDelta)> {
         use crate::snapshot::capture::check_deadline;
@@ -1753,6 +1759,7 @@ impl AddressSpaceMgr {
         let mut buffer = vec![0u8; 1024 * 1024];
         let mut writeback_from = 0u64;
         let mut writeback_supported = true;
+        let mut writeback_calls = 0u64;
         let mut copied_bytes = 0u64;
         #[cfg(feature = "virtio-balloon")]
         let mut proven_zero_bytes = 0u64;
@@ -1839,9 +1846,11 @@ impl AddressSpaceMgr {
                             length: data.len() as u64,
                         });
                     }
-                    if writeback_supported && delta.data_bytes - writeback_from >= 4 * 1024 * 1024 {
-                        // Queue compact DATA while subsequent dirty pages are read;
-                        // the caller applies the capture persistence policy.
+                    if writeback
+                        && writeback_supported
+                        && delta.data_bytes - writeback_from >= 4 * 1024 * 1024
+                    {
+                        // Durable captures queue compact DATA while later pages are read.
                         let result = unsafe {
                             libc::sync_file_range(
                                 file.as_raw_fd(),
@@ -1859,6 +1868,9 @@ impl AddressSpaceMgr {
                                 _ => return Err(AddressManagerError::SnapshotFile(error)),
                             }
                         }
+                        if result == 0 {
+                            writeback_calls += 1;
+                        }
                         writeback_from = delta.data_bytes;
                     }
                     offset += length as u64;
@@ -1867,14 +1879,16 @@ impl AddressSpaceMgr {
         }
         check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
         info!(
-            "Held RAM delta: generation={} data_bytes={} data_ranges={} zero_ranges={} total_us={} copied_bytes={} proven_zero_bytes={}",
+            "Held RAM delta: generation={} data_bytes={} data_ranges={} zero_ranges={} total_us={} copied_bytes={} proven_zero_bytes={} writeback_calls={} writeback_enabled={}",
             generation,
             delta.data_bytes,
             delta.data_ranges.len(),
             delta.zero_ranges.len(),
             started.elapsed().as_micros(),
             copied_bytes,
-            proven_zero_bytes
+            proven_zero_bytes,
+            writeback_calls,
+            writeback
         );
         Ok((GuestMemoryState { regions }, delta))
     }
@@ -3569,7 +3583,7 @@ mod tests {
             let before = usage();
             let started = Instant::now();
             let (saved, delta) = memory
-                .save_held_memory_delta(&vm, 1, &data, started + Duration::from_secs(30))
+                .save_held_memory_delta(&vm, 1, &data, true, started + Duration::from_secs(30))
                 .unwrap();
             let elapsed = started.elapsed();
             let after = usage();
