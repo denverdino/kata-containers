@@ -1518,6 +1518,8 @@ impl AddressSpaceMgr {
         file: &File,
         deadline: std::time::Instant,
     ) -> Result<GuestMemoryState> {
+        const ZERO_PAGE: [u8; 4096] = [0; 4096];
+
         use crate::snapshot::capture::check_deadline;
         use std::convert::TryFrom;
         use std::os::unix::fs::FileExt;
@@ -1638,7 +1640,7 @@ impl AddressSpaceMgr {
                     let prior_write_time = write_time;
                     let mut run = None;
                     for (index, page) in bytes.chunks(4096).enumerate() {
-                        if page.iter().any(|byte| *byte != 0) {
+                        if page != &ZERO_PAGE[..page.len()] {
                             run.get_or_insert(index * 4096);
                         } else {
                             zero_pages += 1;
