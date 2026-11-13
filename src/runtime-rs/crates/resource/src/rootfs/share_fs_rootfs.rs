@@ -222,6 +222,9 @@ impl ShareFsRootfs {
                     "index=off".into(),
                     "metacopy=off".into(),
                     "redirect_dir=off".into(),
+                    // Guest fsync need not persist this upper across host failure.
+                    // Snapshots preserve it in archives; restore rebuilds upper/work.
+                    "volatile".into(),
                 ],
                 ..Default::default()
             };
@@ -471,6 +474,11 @@ mod tests {
                 .await
                 .unwrap();
         let view = Path::new(&original.config.source);
+        let mount = kata_sys_util::mount::get_linux_mount_info(view.to_str().unwrap()).unwrap();
+        assert!(mount
+            .options
+            .iter()
+            .any(|option| option == "volatile" || option == "fsync=volatile"));
         fs::remove_file(view.join("deleted")).unwrap();
         fs::write(view.join("added"), b"saved writable layer").unwrap();
         fs::set_permissions(view, fs::Permissions::from_mode(0o711)).unwrap();
@@ -506,6 +514,11 @@ mod tests {
         .await
         .unwrap();
         let view = Path::new(&restored.config.source);
+        let mount = kata_sys_util::mount::get_linux_mount_info(view.to_str().unwrap()).unwrap();
+        assert!(mount
+            .options
+            .iter()
+            .any(|option| option == "volatile" || option == "fsync=volatile"));
         assert!(!view.join("deleted").exists());
         assert_eq!(
             fs::read(view.join("added")).unwrap(),
