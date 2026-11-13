@@ -28,6 +28,7 @@ pub const ADMISSION_OPTION: &str = "io.katacontainers.sandbox.snapshot.admission
 pub const ASSET_DIGESTS_OPTION: &str = "io.katacontainers.sandbox.snapshot.asset-digests";
 pub const PERSISTENCE_OPTION: &str = "io.katacontainers.sandbox.snapshot.persistence";
 pub const BOOT_ID_OPTION: &str = "io.katacontainers.sandbox.snapshot.boot-id";
+pub const RESULT_ONLY_OPTION: &str = "io.katacontainers.sandbox.snapshot.result-only";
 pub const SUPPORTED_STATUS: &str = "io.katacontainers.sandbox.snapshot.supported";
 const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_OPERATION_TIMEOUT: Duration = Duration::from_secs(300);
@@ -271,6 +272,28 @@ fn validate_tasks<'a>(tasks: impl Iterator<Item = (&'a str, &'a str)>) -> Result
 }
 
 impl CheckpointSandboxRequest {
+    /// A lookup never admits capture, even if the operation is absent or pending.
+    pub fn is_result_query(&self) -> Result<bool> {
+        let Some(value) = self.options.get(RESULT_ONLY_OPTION) else {
+            return Ok(false);
+        };
+        validate_options(
+            &self.options,
+            &[RESULT_ONLY_OPTION, OPERATION_ID_OPTION, STORAGE_PLAN_OPTION],
+        )?;
+        if value != "true" || !self.tasks.is_empty() {
+            return Err(invalid("result query requires true and no task inventory"));
+        }
+        verify_id(&self.sandbox_id).map_err(|_| invalid("invalid sandbox ID"))?;
+        validate_absolute_path(&self.output_path)?;
+        if operation_id(&self.options)?.is_none() || storage_plan(&self.options)?.is_none() {
+            return Err(invalid(
+                "result query requires operation-id and storage-plan",
+            ));
+        }
+        Ok(true)
+    }
+
     pub fn validate(&self) -> Result<SnapshotOptions> {
         verify_id(&self.sandbox_id).map_err(|_| invalid("invalid sandbox ID"))?;
         validate_absolute_path(&self.output_path)?;

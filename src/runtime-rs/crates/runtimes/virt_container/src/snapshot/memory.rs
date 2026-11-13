@@ -778,7 +778,22 @@ impl SandboxCheckpointRestore for KataSnapshot {
                 deadline,
             )?;
         }
-        super::artifact::seal(&root, fidelity, deadline)?;
+        let config = self.sandbox.snapshot_config().await;
+        super::artifact::seal(
+            &root,
+            fidelity,
+            super::artifact::ArtifactIdentity {
+                operation_id: context.operation.identity.operation_id.clone(),
+                sandbox_id: context.operation.identity.sandbox_id.clone(),
+                activation_id: context.operation.plan.activation_id.clone(),
+                cache_boot_id: session.manifest.cache_boot_id.clone(),
+                shape: (fidelity == Fidelity::Memory).then_some(super::artifact::ArtifactShape {
+                    vcpus: config.cpu_info.default_vcpus as u32,
+                    memory_mib: config.memory_info.default_memory,
+                }),
+            },
+            deadline,
+        )?;
         info!(sl!(), "sandbox snapshot phase";
             "operation_id" => context.operation.identity.operation_id.as_str(),
             "sandbox_id" => context.operation.identity.sandbox_id.as_str(),

@@ -10,6 +10,7 @@ use anyhow::{ensure, Result};
 use common::snapshot::operation::Fidelity;
 use resource::snapshot::SnapshotSource;
 use serde::{Deserialize, Serialize};
+use std::os::unix::fs::MetadataExt;
 use std::{collections::BTreeMap, fs::File, io::Read, os::fd::AsRawFd, time::Instant};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -17,6 +18,7 @@ use std::{collections::BTreeMap, fs::File, io::Read, os::fd::AsRawFd, time::Inst
 struct ArtifactFile {
     path: String,
     logical_bytes: u64,
+    modified_ns: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -24,8 +26,28 @@ struct ArtifactFile {
 struct Artifact {
     version: u32,
     fidelity: Fidelity,
+    identity: ArtifactIdentity,
     files: Vec<ArtifactFile>,
     data_files: Vec<String>,
+}
+
+/// Capture identity is metadata, not proof that Suspend released its source.
+/// The operation journal supplies that terminal acknowledgment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ArtifactIdentity {
+    pub operation_id: String,
+    pub sandbox_id: String,
+    pub activation_id: String,
+    pub cache_boot_id: Option<String>,
+    pub shape: Option<ArtifactShape>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ArtifactShape {
+    pub vcpus: u32,
+    pub memory_mib: u32,
 }
 
 pub(super) fn directory_files(directory: &File, native: bool) -> Result<Vec<String>> {
@@ -48,12 +70,17 @@ pub(super) fn directory_files(directory: &File, native: bool) -> Result<Vec<Stri
     Ok(names)
 }
 
-pub(super) fn seal(root: &SnapshotSource, fidelity: Fidelity, deadline: Instant) -> Result<()> {
+pub(super) fn seal(
+    root: &SnapshotSource,
+    fidelity: Fidelity,
+    identity: ArtifactIdentity,
+    deadline: Instant,
+) -> Result<()> {
     verify_root(root)?;
     let mut files = BTreeMap::new();
     let mut insert = |path: String, file: File| -> Result<()> {
         ensure!(
-            files.insert(path, file.metadata()?.len()).is_none(),
+            files.insert(path, file.metadata()?).is_none(),
             "duplicate artifact file"
         );
         ensure!(files.len() <= 512, "artifact inventory exceeds limit");
@@ -96,21 +123,57 @@ pub(super) fn seal(root: &SnapshotSource, fidelity: Fidelity, deadline: Instant)
             )?;
         }
     }
-    let data_files = files
+    let entry = |(path, metadata): (String, std::fs::Metadata)| ArtifactFile {
+        path,
+        logical_bytes: metadata.len(),
+        modified_ns: metadata.mtime() * 1_000_000_000 + metadata.mtime_nsec(),
+    };
+    let data_files: Vec<_> = files
         .keys()
         .filter(|path| path.as_str() == "volumes.json" || path.starts_with("fs/"))
         .cloned()
         .collect();
-    let artifact = Artifact {
-        version: 1,
-        fidelity,
-        files: files
-            .into_iter()
-            .map(|(path, logical_bytes)| ArtifactFile {
-                path,
-                logical_bytes,
+    // A data-only restore can transfer this descriptor without RAM or rootfs.
+    let data = Artifact {
+        version: 2,
+        fidelity: Fidelity::Volumes,
+        identity: ArtifactIdentity {
+            cache_boot_id: None,
+            shape: None,
+            ..identity.clone()
+        },
+        files: data_files
+            .iter()
+            .map(|path| {
+                let metadata = &files[path];
+                ArtifactFile {
+                    path: path.clone(),
+                    logical_bytes: metadata.len(),
+                    modified_ns: metadata.mtime() * 1_000_000_000 + metadata.mtime_nsec(),
+                }
             })
             .collect(),
+        data_files: data_files.clone(),
+    };
+    seal_document(
+        root,
+        "data-artifact.json",
+        &serde_json::to_vec(&data)?,
+        deadline,
+    )?;
+    files.insert(
+        "data-artifact.json".into(),
+        open_child(&root.handle, "data-artifact.json", false)?.metadata()?,
+    );
+    ensure!(files.len() <= 512, "artifact inventory exceeds limit");
+    let mut data_files = data_files;
+    data_files.push("data-artifact.json".into());
+    data_files.sort();
+    let artifact = Artifact {
+        version: 2,
+        fidelity,
+        identity,
+        files: files.into_iter().map(entry).collect(),
         data_files,
     };
     seal_document(
@@ -136,7 +199,7 @@ pub(super) fn verify(root: &SnapshotSource, fidelity: Fidelity) -> Result<()> {
     );
     let artifact: Artifact = serde_json::from_slice(&bytes)?;
     ensure!(
-        artifact.version == 1
+        artifact.version == 2
             && artifact.fidelity == fidelity
             && !artifact.files.is_empty()
             && artifact.files.len() <= 512,
@@ -146,7 +209,12 @@ pub(super) fn verify(root: &SnapshotSource, fidelity: Fidelity) -> Result<()> {
     for entry in artifact.files {
         let parts: Vec<_> = entry.path.split('/').collect();
         let file = match parts.as_slice() {
-            [name] if matches!(*name, "memory.json" | "storage.json" | "volumes.json") => {
+            [name]
+                if matches!(
+                    *name,
+                    "memory.json" | "storage.json" | "volumes.json" | "data-artifact.json"
+                ) =>
+            {
                 open_child(&root.handle, name, false)?
             }
             [directory, name] if matches!(*directory, "native" | "rootfs" | "fs") => {
@@ -167,7 +235,11 @@ pub(super) fn verify(root: &SnapshotSource, fidelity: Fidelity) -> Result<()> {
     }
     let data: Vec<_> = files
         .keys()
-        .filter(|path| path.as_str() == "volumes.json" || path.starts_with("fs/"))
+        .filter(|path| {
+            path.as_str() == "volumes.json"
+                || path.as_str() == "data-artifact.json"
+                || path.starts_with("fs/")
+        })
         .cloned()
         .collect();
     ensure!(
@@ -206,6 +278,16 @@ mod tests {
         seal(
             &root,
             Fidelity::Memory,
+            ArtifactIdentity {
+                operation_id: "capture".into(),
+                sandbox_id: "sandbox".into(),
+                activation_id: "source".into(),
+                cache_boot_id: None,
+                shape: Some(ArtifactShape {
+                    vcpus: 1,
+                    memory_mib: 128,
+                }),
+            },
             Instant::now() + Duration::from_secs(10),
         )
         .unwrap();
@@ -213,8 +295,11 @@ mod tests {
         let descriptor: Artifact =
             serde_json::from_slice(&fs::read(temporary.path().join("artifact.json")).unwrap())
                 .unwrap();
-        assert_eq!(descriptor.files.len(), 9);
-        assert_eq!(descriptor.data_files, ["fs/shared.tar", "volumes.json"]);
+        assert_eq!(descriptor.files.len(), 10);
+        assert_eq!(
+            descriptor.data_files,
+            ["data-artifact.json", "fs/shared.tar", "volumes.json"]
+        );
         assert!(descriptor
             .files
             .iter()
@@ -244,6 +329,16 @@ mod tests {
         assert!(seal(
             &root,
             Fidelity::Memory,
+            ArtifactIdentity {
+                operation_id: "capture".into(),
+                sandbox_id: "sandbox".into(),
+                activation_id: "source".into(),
+                cache_boot_id: None,
+                shape: Some(ArtifactShape {
+                    vcpus: 1,
+                    memory_mib: 128
+                })
+            },
             Instant::now() + Duration::from_secs(10)
         )
         .is_err());

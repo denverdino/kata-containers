@@ -527,7 +527,9 @@ impl RuntimeHandlerManager {
         use common::{error::Error, snapshot::operation_deadline};
         let (sandbox_id, deadline) = match &req {
             SandboxRequest::CheckpointSandbox(checkpoint) => {
-                checkpoint.validate()?;
+                if !checkpoint.is_result_query()? {
+                    checkpoint.validate()?;
+                }
                 (&checkpoint.sandbox_id, checkpoint.operation_deadline)
             }
             SandboxRequest::RestoreSandbox(restore) => {
@@ -649,6 +651,10 @@ impl RuntimeHandlerManager {
             OperationIdentity, OperationJournal, OperationKind, Outcome, Phase,
         };
         use common::snapshot::{OPERATION_ID_OPTION, STORAGE_PLAN_OPTION};
+        let query = match req {
+            SandboxRequest::CheckpointSandbox(request) => request.is_result_query()?,
+            _ => false,
+        };
         let (identity, plan_path, mut task_ids, prepare) = match req {
             SandboxRequest::CheckpointSandbox(request) => {
                 if !request.options.contains_key(OPERATION_ID_OPTION) {
@@ -658,7 +664,16 @@ impl RuntimeHandlerManager {
                     return Ok(None);
                 };
                 (
-                    OperationIdentity::checkpoint(request)?,
+                    if query {
+                        OperationIdentity {
+                            sandbox_id: request.sandbox_id.clone(),
+                            operation_id: request.options[OPERATION_ID_OPTION].clone(),
+                            kind: OperationKind::Suspend,
+                            request: serde_json::json!({"output_path": request.output_path}),
+                        }
+                    } else {
+                        OperationIdentity::checkpoint(request)?
+                    },
                     PathBuf::from(plan),
                     request
                         .tasks
@@ -707,23 +722,44 @@ impl RuntimeHandlerManager {
         let replay = tokio::task::spawn_blocking(move || -> Result<Option<SandboxResponse>> {
             let _permit = permit;
             let input_root = plan_path.parent().context("storage plan has no parent")?;
+            let missing = || {
+                if query {
+                    Err(common::error::Error::SandboxOperationNotFound(
+                        identity.operation_id.clone(),
+                    )
+                    .into())
+                } else {
+                    Ok(None)
+                }
+            };
             let Some(journal) = OperationJournal::open_existing(input_root, &identity.sandbox_id)?
             else {
-                return Ok(None);
+                return missing();
             };
             let Some(record) = journal.get(&identity.operation_id)? else {
-                return Ok(None);
+                return missing();
             };
-            if record.identity != identity
-                || record.plan_path != plan_path
-                || record.task_ids != task_ids
-            {
+            let matches = if query {
+                record.identity.sandbox_id == identity.sandbox_id
+                    && record.identity.kind == OperationKind::Suspend
+                    && record.identity.request.get("output_path")
+                        == identity.request.get("output_path")
+            } else {
+                record.identity == identity && record.task_ids == task_ids
+            };
+            if !matches || record.plan_path != plan_path {
                 return Err(common::error::Error::SandboxOperationPrecondition(
                     "operation ID was reused with different inputs".into(),
                 )
                 .into());
             }
             if record.phase != Phase::Completed {
+                if query {
+                    return Err(common::error::Error::SandboxOperationPrecondition(
+                        "capture result is not complete".into(),
+                    )
+                    .into());
+                }
                 return Ok(None);
             }
             if record.identity.kind == OperationKind::Restore
@@ -2009,6 +2045,97 @@ mod tests {
                 .insert(common::snapshot::INTENT_OPTION.into(), intent.into());
         }
         request
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_result_only_never_admits_or_initializes_a_runtime() {
+        use common::snapshot::{
+            operation::{OperationIdentity, OperationJournal},
+            OPERATION_ID_OPTION, RESULT_ONLY_OPTION, STORAGE_PLAN_OPTION,
+        };
+        for state in ["missing", "pending", "released"] {
+            let root = tempfile::tempdir().unwrap();
+            let original = retryable_checkpoint(root.path(), "suspend");
+            let SandboxRequest::CheckpointSandbox(capture) = &original else {
+                unreachable!()
+            };
+            let script = Arc::new(CheckpointScript::default());
+            if state == "released" {
+                checkpoint_manager(script.clone())
+                    .await
+                    .handler_sandbox_message(original.clone())
+                    .await
+                    .unwrap();
+            } else if state == "pending" {
+                OperationJournal::open(root.path(), "sandbox")
+                    .unwrap()
+                    .admit(
+                        OperationIdentity::checkpoint(capture).unwrap(),
+                        Path::new(&capture.options[STORAGE_PLAN_OPTION]),
+                        &capture
+                            .tasks
+                            .iter()
+                            .map(|task| task.task_id.clone())
+                            .collect::<Vec<_>>(),
+                        1,
+                    )
+                    .unwrap();
+            }
+            let query =
+                SandboxRequest::CheckpointSandbox(common::types::CheckpointSandboxRequest {
+                    sandbox_id: capture.sandbox_id.clone(),
+                    output_path: capture.output_path.clone(),
+                    options: vec![
+                        (RESULT_ONLY_OPTION.into(), "true".into()),
+                        (OPERATION_ID_OPTION.into(), "operation-1".into()),
+                        (
+                            STORAGE_PLAN_OPTION.into(),
+                            capture.options[STORAGE_PLAN_OPTION].clone(),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    tasks: vec![],
+                    operation_deadline: None,
+                });
+            let (sender, _receiver) = channel(8);
+            let manager = RuntimeHandlerManager::new("sandbox", sender).unwrap();
+            let before = script.steps();
+            let result = manager.handler_sandbox_message(query.clone()).await;
+            match state {
+                "released" => {
+                    result.unwrap();
+                    manager
+                        .handler_sandbox_message(query.clone())
+                        .await
+                        .unwrap();
+                }
+                "missing" => assert!(matches!(
+                    result.unwrap_err().downcast_ref::<common::error::Error>(),
+                    Some(common::error::Error::SandboxOperationNotFound(_))
+                )),
+                "pending" => assert!(matches!(
+                    result.unwrap_err().downcast_ref::<common::error::Error>(),
+                    Some(common::error::Error::SandboxOperationPrecondition(_))
+                )),
+                _ => unreachable!(),
+            }
+            assert!(manager.inner.read().await.runtime_instance.is_none());
+            assert_eq!(script.steps(), before);
+            if state == "missing" {
+                assert!(!root.path().join(".kata-snapshot-operations").exists());
+            }
+            if state == "released" {
+                let SandboxRequest::CheckpointSandbox(mut wrong) = query else {
+                    unreachable!()
+                };
+                wrong.output_path.push_str("-different");
+                assert!(manager
+                    .handler_sandbox_message(SandboxRequest::CheckpointSandbox(wrong))
+                    .await
+                    .is_err());
+            }
+        }
     }
 
     #[tokio::test]

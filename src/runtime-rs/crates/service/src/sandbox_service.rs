@@ -20,6 +20,7 @@ use ttrpc::{self, r#async::TtrpcContext};
 fn map_runtime_error(err: anyhow::Error) -> ttrpc::Error {
     let code = match err.downcast_ref::<CommonError>() {
         Some(CommonError::InvalidSandboxOperation(_)) => ttrpc::Code::INVALID_ARGUMENT,
+        Some(CommonError::SandboxOperationNotFound(_)) => ttrpc::Code::NOT_FOUND,
         Some(CommonError::SandboxOperationPrecondition(_)) => ttrpc::Code::FAILED_PRECONDITION,
         Some(CommonError::SandboxOperationUnsupported(_)) => ttrpc::Code::UNIMPLEMENTED,
         Some(CommonError::SandboxOperationDeadline(_)) => ttrpc::Code::DEADLINE_EXCEEDED,
@@ -139,6 +140,10 @@ mod snapshot_tests {
             (
                 CommonError::InvalidSandboxOperation("invalid".into()),
                 ttrpc::Code::INVALID_ARGUMENT,
+            ),
+            (
+                CommonError::SandboxOperationNotFound("absent".into()),
+                ttrpc::Code::NOT_FOUND,
             ),
             (
                 CommonError::SandboxOperationPrecondition("conflict".into()),

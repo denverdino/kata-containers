@@ -24,6 +24,8 @@ pub enum Error {
     ProcessAlreadyTerminated,
     #[error("invalid sandbox checkpoint/restore request: {0}")]
     InvalidSandboxOperation(String),
+    #[error("sandbox checkpoint/restore result not found: {0}")]
+    SandboxOperationNotFound(String),
     #[error("sandbox checkpoint/restore precondition failed: {0}")]
     SandboxOperationPrecondition(String),
     #[error("sandbox checkpoint/restore is unsupported: {0}")]

@@ -457,9 +457,6 @@ impl OperationJournal {
             None if !has_operation_records(&root, None)? => return Ok(None),
             None => anyhow::bail!("operation results directory is missing"),
         };
-        for directory in [&input_root, &operations, &root, &results].iter() {
-            sync_directory(directory)?;
-        }
         Ok(Some(Self {
             input_root,
             root,
