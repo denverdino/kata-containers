@@ -312,3 +312,45 @@ fn backend_seeded_cow_reclaim_and_failed_export_cycles() {
         );
     }
 }
+
+#[test]
+fn backend_empty_preallocated_output_stays_sparse() {
+    use std::os::unix::io::AsRawFd;
+    let (mut vm, _real) = paused_counter_vm();
+    let ram = vm.address_space.vm_memory().unwrap();
+    ram.write_slice(&[0x71; 4096], GuestAddress(0x5000))
+        .unwrap();
+    let state = TempFile::new().unwrap();
+    let memory = TempFile::new().unwrap();
+    assert_eq!(
+        unsafe {
+            libc::fallocate(
+                memory.as_file().as_raw_fd(),
+                libc::FALLOC_FL_KEEP_SIZE,
+                0,
+                16 << 20,
+            )
+        },
+        0
+    );
+    assert_eq!(memory.as_file().metadata().unwrap().len(), 0);
+    assert!(memory.as_file().metadata().unwrap().blocks() * 512 >= 16 << 20);
+    vm.begin_capture(1, deadline()).unwrap();
+    let result = vm.export_held_snapshot(1, deadline(), &files(&state, &memory));
+    vm.vcpu_manager().unwrap().exit_all_vcpus().unwrap();
+    result.unwrap();
+    let output = memory.as_file().metadata().unwrap();
+    assert_eq!(output.len(), 16 << 20);
+    assert!(
+        output.blocks() * 512 < output.len() / 2,
+        "must discard preallocated empty output extents"
+    );
+    let mut page = [0; 4096];
+    memory.as_file().read_exact_at(&mut page, 0x5000).unwrap();
+    assert_eq!(page, [0x71; 4096]);
+    memory
+        .as_file()
+        .read_exact_at(&mut page, (16 << 20) - 4096)
+        .unwrap();
+    assert_eq!(page, [0; 4096]);
+}

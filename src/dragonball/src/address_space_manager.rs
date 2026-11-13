@@ -1523,7 +1523,7 @@ impl AddressSpaceMgr {
 
         use crate::snapshot::capture::check_deadline;
         use std::convert::TryFrom;
-        use std::os::unix::fs::FileExt;
+        use std::os::unix::fs::{FileExt, MetadataExt};
         use std::time::{Duration, Instant};
         check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
 
@@ -1552,7 +1552,11 @@ impl AddressSpaceMgr {
             .vm_memory()
             .ok_or(AddressManagerError::GuestMemoryNotInitialized)?;
         check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
-        file.set_len(0).map_err(AddressManagerError::SnapshotFile)?;
+        // On ext4, even an empty truncate can cause writeback on close.
+        let output = file.metadata().map_err(AddressManagerError::SnapshotFile)?;
+        if output.len() != 0 || output.blocks() != 0 {
+            file.set_len(0).map_err(AddressManagerError::SnapshotFile)?;
+        }
         let mut regions = Vec::new();
         let mut image_offset = 0;
         let mut buffer = vec![0u8; 1024 * 1024];
@@ -1743,7 +1747,7 @@ impl AddressSpaceMgr {
     ) -> Result<(GuestMemoryState, crate::snapshot::memory::MemoryDelta)> {
         use crate::snapshot::capture::check_deadline;
         use crate::snapshot::memory::{MemoryDataRange, MemoryDelta};
-        use std::os::unix::fs::FileExt;
+        use std::os::unix::fs::{FileExt, MetadataExt};
         if !self.memory_file_offsets_valid {
             return Err(AddressManagerError::InvalidOperation);
         }
@@ -1773,7 +1777,11 @@ impl AddressSpaceMgr {
             .transpose()
             .map_err(|_| AddressManagerError::InvalidOperation)?;
         check_deadline(deadline).map_err(AddressManagerError::SnapshotFile)?;
-        file.set_len(0).map_err(AddressManagerError::SnapshotFile)?;
+        // On ext4, even an empty truncate can cause writeback on close.
+        let output = file.metadata().map_err(AddressManagerError::SnapshotFile)?;
+        if output.len() != 0 || output.blocks() != 0 {
+            file.set_len(0).map_err(AddressManagerError::SnapshotFile)?;
+        }
         for region in &map.regions {
             regions.push(GuestMemoryRegionState {
                 guest_addr: region.guest_base,

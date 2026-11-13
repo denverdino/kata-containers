@@ -2553,9 +2553,26 @@ pub(super) mod tests {
                 .unwrap();
             let next_state = TempFile::new().unwrap();
             let next_data = TempFile::new().unwrap();
+            assert_eq!(
+                unsafe {
+                    libc::fallocate(
+                        next_data.as_file().as_raw_fd(),
+                        libc::FALLOC_FL_KEEP_SIZE,
+                        0,
+                        16 << 20,
+                    )
+                },
+                0
+            );
+            assert_eq!(next_data.as_file().metadata().unwrap().len(), 0);
+            assert!(next_data.as_file().metadata().unwrap().blocks() > 0);
             let mut next = files(&next_state, &next_data);
             next.memory_mode = MemorySnapshotMode::Delta;
             target.export_held_snapshot(1, deadline(), &next).unwrap();
+            assert!(
+                next.memory.metadata().unwrap().blocks() * 512 < 1 << 20,
+                "compact delta retained preallocated empty output extents"
+            );
             let mut reader = next.state.try_clone().unwrap();
             reader.seek(SeekFrom::Start(0)).unwrap();
             let saved: MicrovmState = serde_json::from_reader(reader).unwrap();
