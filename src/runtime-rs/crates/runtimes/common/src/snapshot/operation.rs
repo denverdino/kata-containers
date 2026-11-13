@@ -457,6 +457,11 @@ impl OperationJournal {
             None if !has_operation_records(&root, None)? => return Ok(None),
             None => anyhow::bail!("operation results directory is missing"),
         };
+        // A previous rename may be visible after an interrupted directory sync.
+        // Re-establish durability before acknowledging its result.
+        for directory in [&input_root, &operations, &root, &results].iter() {
+            sync_directory(directory)?;
+        }
         Ok(Some(Self {
             input_root,
             root,
