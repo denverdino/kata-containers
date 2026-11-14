@@ -493,10 +493,13 @@ impl OperationJournal {
         let lock = Flock::lock(file, FlockArg::LockExclusiveNonblock)
             .map_err(|(_, error)| std::io::Error::from_raw_os_error(error as i32))
             .context("lock operation journal")?;
-        sync_directory(&root)?;
         let results = private_child(&root, "results")?;
-        sync_directory(&results)?;
         probe_noreplace(&results)?;
+        // The probe syncs results. Persist the remaining directory entries after
+        // creating the hierarchy, before any admission can acknowledge it.
+        for directory in [&root, &operations, &root_input].iter() {
+            sync_directory(directory)?;
+        }
         let mut journal = Self {
             input_root: root_input,
             root,
@@ -1033,7 +1036,6 @@ fn private_child(parent: &PinnedPathBuf, name: &str) -> Result<PinnedPathBuf> {
         Err(error) => return Err(error.into()),
     };
     private_directory(&child)?;
-    sync_directory(parent)?;
     Ok(child)
 }
 
