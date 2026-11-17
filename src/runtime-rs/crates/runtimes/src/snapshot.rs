@@ -26,13 +26,16 @@ use tokio::time::Instant;
 
 const CLEANUP_BUDGET: Duration = Duration::from_secs(20);
 
-pub(crate) async fn restore(
-    runtime: CheckpointRestoreRuntime,
+pub(crate) async fn restore<F>(
+    runtime: F,
     gate: Arc<OperationGate>,
     journal_io: Arc<tokio::sync::Semaphore>,
     request: common::types::RestoreSandboxRequest,
     deadline: Instant,
-) -> Result<SandboxResponse> {
+) -> Result<SandboxResponse>
+where
+    F: std::future::Future<Output = Result<CheckpointRestoreRuntime>> + Send + 'static,
+{
     let identity = OperationIdentity::restore(&request)?;
     let plan_path = request
         .validate()?
@@ -43,11 +46,15 @@ pub(crate) async fn restore(
     let handle = tokio::runtime::Handle::current();
     let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        handle.block_on(async move {
+        // Initialization cannot start until this operation holds the fence.
+        // Its host setup can overlap journal IO; both precede VM preparation.
+        let initialization = handle.spawn(runtime);
+        let admission = (|| {
             let input_root = Path::new(&plan_path)
                 .parent()
-                .context("storage plan has no parent")?;
-            let mut journal = OperationJournal::open(input_root, &identity.sandbox_id)?;
+                .context("storage plan has no parent")?
+                .to_path_buf();
+            let mut journal = OperationJournal::open(&input_root, &identity.sandbox_id)?;
             let end = unix_ms()?
                 .checked_add(
                     deadline
@@ -61,14 +68,59 @@ pub(crate) async fn restore(
                 .iter()
                 .map(|task| task.task_id.clone())
                 .collect();
-            let record = match journal.admit(identity, Path::new(&plan_path), &tasks, end) {
-                Ok(record) => record,
-                Err(error) if error.is::<AdmissionRejected>() => {
+            let record = journal.admit(identity, Path::new(&plan_path), &tasks, end)?;
+            Ok::<_, anyhow::Error>((journal, record, input_root))
+        })();
+        // Retain the fence and journal permit until initialization has joined,
+        // including when admission fails or the caller has already timed out.
+        let initialized = handle
+            .block_on(initialization)
+            .context("restore runtime initialization task failed")
+            .and_then(|result| result);
+        let (mut journal, record, input_root) = match admission {
+            Ok(admission) => admission,
+            Err(error) => {
+                if let Err(initialization_error) = initialized {
+                    return Err(initialization_error.context(SnapshotOutcomeUnknown(
+                        "runtime initialization did not complete".into(),
+                    )));
+                }
+                if error.is::<AdmissionRejected>() {
+                    fence.reject_admission();
+                }
+                return Err(error);
+            }
+        };
+        let runtime = match initialized {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let rejected = matches!(
+                    error.downcast_ref::<Error>(),
+                    Some(Error::SandboxOperationUnsupported(_))
+                ) && record.phase == Phase::Admitted
+                    && !record.uncertain;
+                if record.phase != Phase::Completed {
+                    journal.advance(
+                        &record.identity.operation_id,
+                        if rejected {
+                            Phase::Completed
+                        } else {
+                            Phase::OutcomeUnknown
+                        },
+                        rejected.then_some(Outcome::Rejected),
+                        Some(error_text(&error)),
+                    )?;
+                }
+                if rejected {
                     fence.reject_admission();
                     return Err(error);
                 }
-                Err(error) => return Err(error),
-            };
+                return Err(error.context(SnapshotOutcomeUnknown(
+                    "runtime initialization did not complete".into(),
+                )));
+            }
+        };
+        handle.block_on(async move {
             let response =
                 run_restore(&runtime, &mut journal, &request, record, fence, deadline).await?;
             if request.validate()?.stage == common::snapshot::RestoreStage::Prepare {
@@ -80,13 +132,7 @@ pub(crate) async fn restore(
                             .context("missing operation ID")?,
                     )?
                     .context("restore record disappeared")?;
-                schedule_restore_expiry(
-                    runtime,
-                    gate,
-                    journal_io,
-                    input_root.to_path_buf(),
-                    record,
-                );
+                schedule_restore_expiry(runtime, gate, journal_io, input_root, record);
             }
             Ok(response)
         })

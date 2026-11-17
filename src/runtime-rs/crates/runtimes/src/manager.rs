@@ -175,6 +175,9 @@ impl RuntimeHandlerManagerInner {
         spec: Option<&oci::Spec>,
         options: &Option<Vec<u8>>,
     ) -> Result<()> {
+        if self.runtime_instance.is_some() {
+            return Ok(());
+        }
         init_runtime_handlers()?;
 
         let mut config =
@@ -491,10 +494,6 @@ impl RuntimeHandlerManager {
         options: &Option<Vec<u8>>,
     ) -> Result<()> {
         let mut inner = self.inner.write().await;
-        // return if runtime instance has init
-        if inner.runtime_instance.is_some() {
-            return Ok(());
-        }
         inner.try_init(sandbox_config, None, options).await
     }
 
@@ -583,14 +582,26 @@ impl RuntimeHandlerManager {
                     .context("invalid restore runtime options")?;
                     Some(task.options.clone())
                 };
-                tokio::time::timeout_at(
+                let inner = self.inner.clone();
+                let config = restore.sandbox_config.clone();
+                let initialization = async move {
+                    let mut inner = tokio::time::timeout_at(deadline, inner.write()).await?;
+                    tokio::time::timeout_at(deadline, inner.try_init(config, None, &runtime_options))
+                        .await??;
+                    inner
+                        .get_runtime_instance()
+                        .and_then(|runtime| runtime.checkpoint_restore.clone())
+                        .ok_or_else(|| Error::SandboxOperationUnsupported(
+                            "checkpoint/restore transaction is not installed for this profile".into(),
+                        ).into())
+                };
+                return crate::snapshot::restore(
+                    initialization,
+                    self.operation_gate.clone(),
+                    self.journal_io.clone(),
+                    *restore.clone(),
                     deadline,
-                    self.operation_gate.run(self.sandbox_init_runtime_instance(
-                        restore.sandbox_config.clone(),
-                        &runtime_options,
-                    )),
-                )
-                .await??;
+                ).await;
             }
         }
         let inner = tokio::time::timeout_at(deadline, self.inner.read())
@@ -627,7 +638,7 @@ impl RuntimeHandlerManager {
             }
             (SandboxRequest::RestoreSandbox(request), Some(runtime)) => {
                 crate::snapshot::restore(
-                    runtime,
+                    std::future::ready(Ok(runtime)),
                     self.operation_gate.clone(),
                     self.journal_io.clone(),
                     *request,
@@ -2138,31 +2149,296 @@ mod tests {
         }
     }
 
+    fn retryable_restore(root: &Path) -> common::types::RestoreSandboxRequest {
+        use common::snapshot::{OPERATION_ID_OPTION, STORAGE_PLAN_OPTION};
+        common::types::RestoreSandboxRequest {
+                sandbox_config:SandboxConfig {sandbox_id:"sandbox".into(), hostname:"actor".into(), dns:vec![], network_env:SandboxNetworkEnv::default(),
+                    annotations:HashMap::new(), hooks:None, shm_size:65536,
+                    state:serde_json::from_value(serde_json::json!({"id":"sandbox","status":"creating","bundle":"/private/sandbox"})).unwrap()},
+                checkpoint_path:root.join("checkpoint").display().to_string(),
+                options:HashMap::from([(OPERATION_ID_OPTION.into(), "restore-1".into()),(STORAGE_PLAN_OPTION.into(),operation_plan(root).display().to_string()),
+                    (common::RESTORE_PHASE_OPTION.into(),common::RESTORE_PHASE_PREPARE.into())]),
+                tasks:vec![common::types::SandboxRestoreTask {checkpoint_key:"main".into(),task_id:"task-main".into(),bundle:"/private/main".into(),
+                    terminal:false,stdin:None,stdout:None,stderr:None,options_type_url:String::new(),options:vec![]}],
+                operation_deadline:None,
+            }
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_restore_initialization_failure_keeps_uncertainty() {
+        use common::snapshot::operation::{OperationGate, OperationJournal, Phase};
+        for panic in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let request = retryable_restore(root.path());
+            let gate = Arc::new(OperationGate::default());
+            let result = crate::snapshot::restore(
+                async move {
+                    assert!(!panic, "runtime initialization panic");
+                    Err(anyhow::anyhow!("runtime initialization failed"))
+                },
+                gate.clone(),
+                Arc::new(tokio::sync::Semaphore::new(1)),
+                request,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .await;
+            assert!(result
+                .unwrap_err()
+                .is::<common::snapshot::SnapshotOutcomeUnknown>());
+            assert_eq!(gate.status().phase, Some(Phase::OutcomeUnknown));
+            assert!(gate.mutation().is_err());
+            let journal = OperationJournal::open_existing(root.path(), "sandbox")
+                .unwrap()
+                .unwrap();
+            let record = journal.get("restore-1").unwrap().unwrap();
+            assert_eq!(record.phase, Phase::Admitted);
+            assert!(record.uncertain && record.outcome.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_restore_initialization_outlives_caller() {
+        use common::snapshot::operation::Phase;
+        use std::future::Future;
+        let root = tempfile::tempdir().unwrap();
+        let request = retryable_restore(root.path());
+        let manager = checkpoint_manager(Arc::new(CheckpointScript::default())).await;
+        let runtime = manager
+            .inner
+            .read()
+            .await
+            .get_runtime_instance()
+            .unwrap()
+            .checkpoint_restore
+            .clone()
+            .unwrap();
+        let (started, initialization) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut caller = Box::pin(crate::snapshot::restore(
+            async move {
+                started.send(()).unwrap();
+                held.await.unwrap();
+                Ok(runtime)
+            },
+            manager.operation_gate.clone(),
+            manager.journal_io.clone(),
+            request,
+            deadline,
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(caller.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        initialization.await.unwrap();
+        drop(caller);
+        assert!(manager.operation_gate.mutation().is_err());
+        release.send(()).unwrap();
+        let fence = manager
+            .operation_gate
+            .begin("restore-1", deadline)
+            .await
+            .unwrap();
+        assert_eq!(manager.operation_gate.status().phase, Some(Phase::Prepared));
+        fence.reject_admission();
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_restore_admission_failure_joins_initialization() {
+        use common::snapshot::operation::Phase;
+        for initialization_fails in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let request = retryable_restore(root.path());
+            std::fs::write(root.path().join("storage.json"), b"invalid-json").unwrap();
+            let manager = checkpoint_manager(Arc::new(CheckpointScript::default())).await;
+            let runtime = manager
+                .inner
+                .read()
+                .await
+                .get_runtime_instance()
+                .unwrap()
+                .checkpoint_restore
+                .clone()
+                .unwrap();
+            let result = crate::snapshot::restore(
+                async move {
+                    tokio::task::yield_now().await;
+                    if initialization_fails {
+                        anyhow::bail!("initializer failure takes precedence");
+                    }
+                    Ok(runtime)
+                },
+                manager.operation_gate.clone(),
+                manager.journal_io.clone(),
+                request,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+            if initialization_fails {
+                assert!(result.is::<common::snapshot::SnapshotOutcomeUnknown>());
+                assert!(format!("{result:#}").contains("initializer failure takes precedence"));
+                assert_eq!(
+                    manager.operation_gate.status().phase,
+                    Some(Phase::OutcomeUnknown)
+                );
+            } else {
+                assert!(result.is::<common::snapshot::operation::AdmissionRejected>());
+                assert!(manager.operation_gate.status().phase.is_none());
+                manager.operation_gate.mutation().unwrap().finish();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_restore_unsupported_initialization_is_rejected() {
+        use common::{
+            error::Error,
+            snapshot::{
+                operation::{OperationGate, OperationIdentity, OperationJournal, Outcome, Phase},
+                STORAGE_PLAN_OPTION,
+            },
+        };
+        use std::os::unix::fs::DirBuilderExt;
+        for state in ["fresh", "prepared", "uncertain", "io-error"] {
+            let root = tempfile::tempdir().unwrap();
+            let request = retryable_restore(root.path());
+            if matches!(state, "prepared" | "uncertain") {
+                let mut journal = OperationJournal::open(root.path(), "sandbox").unwrap();
+                journal
+                    .admit(
+                        OperationIdentity::restore(&request).unwrap(),
+                        Path::new(&request.options[STORAGE_PLAN_OPTION]),
+                        &["task-main".into()],
+                        12345,
+                    )
+                    .unwrap();
+                if state == "prepared" {
+                    journal
+                        .prepare_restore(
+                            "restore-1",
+                            common::types::RestoreSandboxInfo {
+                                pid: 42,
+                                created_at: SystemTime::now(),
+                                spec_type_url: String::new(),
+                                spec: vec![],
+                                tasks: vec![common::types::RestoredSandboxTask {
+                                    checkpoint_key: "main".into(),
+                                    task_id: "task-main".into(),
+                                    rootfs_device_id: "rootfs-main".into(),
+                                }],
+                            },
+                        )
+                        .unwrap();
+                } else {
+                    journal
+                        .advance("restore-1", Phase::OutcomeUnknown, None, None)
+                        .unwrap();
+                }
+            } else if state == "io-error" {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(root.path().join(".kata-snapshot-operations/sandbox/lock"))
+                    .unwrap();
+            }
+            let gate = Arc::new(OperationGate::default());
+            let result = crate::snapshot::restore(
+                async {
+                    Err(Error::SandboxOperationUnsupported("unsupported profile".into()).into())
+                },
+                gate.clone(),
+                Arc::new(tokio::sync::Semaphore::new(1)),
+                request,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+            if state == "fresh" {
+                assert!(matches!(
+                    result.downcast_ref::<Error>(),
+                    Some(Error::SandboxOperationUnsupported(_))
+                ));
+                assert!(gate.status().phase.is_none());
+                gate.mutation().unwrap().finish();
+            } else {
+                assert!(result.is::<common::snapshot::SnapshotOutcomeUnknown>());
+                assert_eq!(gate.status().phase, Some(Phase::OutcomeUnknown));
+                assert!(gate.mutation().is_err());
+            }
+            if state != "io-error" {
+                let journal = OperationJournal::open_existing(root.path(), "sandbox")
+                    .unwrap()
+                    .unwrap();
+                let record = journal.get("restore-1").unwrap().unwrap();
+                if state == "fresh" {
+                    assert_eq!(record.phase, Phase::Completed);
+                    assert_eq!(record.outcome, Some(Outcome::Rejected));
+                } else {
+                    assert!(record.uncertain && record.outcome.is_none());
+                    assert_eq!(
+                        record.phase,
+                        if state == "prepared" {
+                            Phase::Prepared
+                        } else {
+                            Phase::Admitted
+                        }
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_snapshot_restore_staged_activation_and_lost_commit_replay() {
-        use common::snapshot::{
-            operation::{OperationJournal, Outcome, Phase},
-            OPERATION_ID_OPTION, STORAGE_PLAN_OPTION,
-        };
+        use common::snapshot::operation::{OperationJournal, Outcome, Phase};
+        use std::future::Future;
         for lose_commit in [false, true] {
             let root = tempfile::tempdir().unwrap();
-            let plan = operation_plan(root.path());
             let script = Arc::new(CheckpointScript {
                 fail_restore_commit: std::sync::atomic::AtomicBool::new(lose_commit),
                 ..Default::default()
             });
             let manager = checkpoint_manager(script.clone()).await;
-            let mut request = common::types::RestoreSandboxRequest {
-                sandbox_config:SandboxConfig {sandbox_id:"sandbox".into(), hostname:"actor".into(), dns:vec![], network_env:SandboxNetworkEnv::default(),
-                    annotations:HashMap::new(), hooks:None, shm_size:65536,
-                    state:serde_json::from_value(serde_json::json!({"id":"sandbox","status":"creating","bundle":"/private/sandbox"})).unwrap()},
-                checkpoint_path:root.path().join("checkpoint").display().to_string(),
-                options:HashMap::from([(OPERATION_ID_OPTION.into(), "restore-1".into()),(STORAGE_PLAN_OPTION.into(),plan.display().to_string()),
-                    (common::RESTORE_PHASE_OPTION.into(),common::RESTORE_PHASE_PREPARE.into())]),
-                tasks:vec![common::types::SandboxRestoreTask {checkpoint_key:"main".into(),task_id:"task-main".into(),bundle:"/private/main".into(),
-                    terminal:false,stdin:None,stdout:None,stderr:None,options_type_url:String::new(),options:vec![]}],
-                operation_deadline:None,
-            };
+            let mut request = retryable_restore(root.path());
+            let runtime = manager
+                .inner
+                .read()
+                .await
+                .get_runtime_instance()
+                .unwrap()
+                .checkpoint_restore
+                .clone()
+                .unwrap();
+            let mutation = manager.operation_gate.mutation().unwrap();
+            let (initialized, mut initialization) = tokio::sync::oneshot::channel();
+            let mut preparation = Box::pin(crate::snapshot::restore(
+                async move {
+                    initialized.send(()).unwrap();
+                    Ok(runtime)
+                },
+                manager.operation_gate.clone(),
+                manager.journal_io.clone(),
+                request.clone(),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            ));
+            std::future::poll_fn(|cx| {
+                assert!(preparation.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert!(
+                matches!(
+                    initialization.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ),
+                "runtime initialization must wait for exclusive restore admission"
+            );
+            mutation.finish();
+            preparation.await.unwrap();
+            initialization.await.unwrap();
+
             for _ in 0..2 {
                 manager
                     .handler_sandbox_message(SandboxRequest::RestoreSandbox(Box::new(
