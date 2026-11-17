@@ -5,7 +5,7 @@
 use std::{
     convert::TryFrom,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{BufReader, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -692,7 +692,7 @@ fn read_json(file: &File) -> Result<Value> {
         file.metadata()?.len() <= MAX_METADATA_BYTES,
         "Cloud Hypervisor native metadata exceeds limit"
     );
-    serde_json::from_reader(file.take(MAX_METADATA_BYTES + 1))
+    serde_json::from_reader(BufReader::new(file.take(MAX_METADATA_BYTES + 1)))
         .context("decode Cloud Hypervisor native metadata")
 }
 
