@@ -48,7 +48,7 @@ pub(super) struct SnapshotState {
     // The restore view refers to these descriptors through the shim's procfs.
     // Unknown outcomes retain all inputs until the VMM has been reaped.
     files: Vec<Arc<File>>,
-    // Cache output stays pinned until post-seal writeback is submitted.
+    // Cache output stays pinned until its sealed RAM file is validated.
     pending_output: Option<Arc<File>>,
 }
 
@@ -313,15 +313,15 @@ impl CloudHypervisorInner {
                 }
             }
             Operation::Writeback(generation) => {
-                // Replay after source exit has no native output owner. Submission
-                // is a cache optimization; source release retains its own checks.
+                // Same-boot cache RAM can be written back by the kernel after
+                // source release. Retain output validation and release checks.
                 if let Some(directory) = self.snapshot.pending_output.as_ref() {
                     self.require_generation(generation)?;
                     ensure!(
                         self.snapshot.phase == Phase::Saved,
                         "snapshot output is not saved"
                     );
-                    start_memory_writeback(&open_child(directory, "memory-ranges")?)?;
+                    open_child(directory, "memory-ranges")?;
                     self.snapshot.pending_output = None;
                 }
             }
@@ -853,18 +853,6 @@ async fn wait_api(path: &Path, deadline: Instant) -> Result<std::os::unix::net::
             Err(error) => return Err(error).context("connect Cloud Hypervisor API socket"),
         }
     }
-}
-
-// Start RAM writeback before native release and host cleanup can wait for it.
-fn start_memory_writeback(file: &File) -> Result<()> {
-    if unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE) } != 0 {
-        let error = std::io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => {}
-            _ => return Err(error).context("start snapshot RAM writeback"),
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
