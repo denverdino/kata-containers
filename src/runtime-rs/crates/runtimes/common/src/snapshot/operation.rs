@@ -278,6 +278,15 @@ pub struct OperationRecord {
 }
 
 impl OperationRecord {
+    pub fn matches_request(
+        &self,
+        identity: &OperationIdentity,
+        plan_path: &Path,
+        task_ids: &[String],
+    ) -> bool {
+        &self.identity == identity && self.plan_path == plan_path && self.task_ids.as_slice() == task_ids
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(self.version == 1, "unsupported operation record version");
         ensure!(self.sequence > 0, "operation sequence is missing");
@@ -594,10 +603,7 @@ impl OperationJournal {
         let mut task_ids = tasks.to_vec();
         task_ids.sort();
         if let Some(record) = self.get(&identity.operation_id)? {
-            if record.identity != identity
-                || record.plan_path != plan_path
-                || record.task_ids != task_ids
-            {
+            if !record.matches_request(&identity, plan_path, &task_ids) {
                 return Err(
                     precondition("operation ID was reused with different inputs")
                         .context(AdmissionRejected),

@@ -555,7 +555,22 @@ impl RuntimeHandlerManager {
                 Error::SandboxOperationDeadline("before runtime initialization".into()).into(),
             );
         }
-        if let Some(response) = self.replay_snapshot_result(&req, deadline).await? {
+        let inner = self.inner.clone();
+        if let Some(response) = crate::snapshot::replay_result(
+            &req,
+            self.operation_gate.clone(),
+            self.journal_io.clone(),
+            deadline,
+            move || {
+                Ok(inner
+                    .try_read()
+                    .context("runtime is initializing; retry activated acknowledgment")?
+                    .get_runtime_instance()
+                    .and_then(|runtime| runtime.checkpoint_restore.clone()))
+            },
+        )
+        .await?
+        {
             return Ok(response);
         }
         if let SandboxRequest::RestoreSandbox(restore) = &req {
@@ -651,184 +666,6 @@ impl RuntimeHandlerManager {
             )
             .into()),
         }
-    }
-
-    async fn replay_snapshot_result(
-        &self,
-        req: &SandboxRequest,
-        deadline: tokio::time::Instant,
-    ) -> Result<Option<SandboxResponse>> {
-        use common::snapshot::operation::{
-            OperationIdentity, OperationJournal, OperationKind, Outcome, Phase,
-        };
-        use common::snapshot::{OPERATION_ID_OPTION, STORAGE_PLAN_OPTION};
-        let query = match req {
-            SandboxRequest::CheckpointSandbox(request) => request.is_result_query()?,
-            _ => false,
-        };
-        let (identity, plan_path, mut task_ids, prepare) = match req {
-            SandboxRequest::CheckpointSandbox(request) => {
-                if !request.options.contains_key(OPERATION_ID_OPTION) {
-                    return Ok(None);
-                }
-                let Some(plan) = request.options.get(STORAGE_PLAN_OPTION) else {
-                    return Ok(None);
-                };
-                (
-                    if query {
-                        OperationIdentity {
-                            sandbox_id: request.sandbox_id.clone(),
-                            operation_id: request.options[OPERATION_ID_OPTION].clone(),
-                            kind: OperationKind::Suspend,
-                            request: serde_json::json!({"output_path": request.output_path}),
-                        }
-                    } else {
-                        OperationIdentity::checkpoint(request)?
-                    },
-                    PathBuf::from(plan),
-                    request
-                        .tasks
-                        .iter()
-                        .map(|task| task.task_id.clone())
-                        .collect::<Vec<_>>(),
-                    false,
-                )
-            }
-            SandboxRequest::RestoreSandbox(request) => {
-                if !request.options.contains_key(OPERATION_ID_OPTION) {
-                    return Ok(None);
-                }
-                let Some(plan) = request.options.get(STORAGE_PLAN_OPTION) else {
-                    return Ok(None);
-                };
-                (
-                    OperationIdentity::restore(request)?,
-                    PathBuf::from(plan),
-                    request
-                        .tasks
-                        .iter()
-                        .map(|task| task.task_id.clone())
-                        .collect::<Vec<_>>(),
-                    request
-                        .options
-                        .get(common::RESTORE_PHASE_OPTION)
-                        .map(String::as_str)
-                        == Some(common::RESTORE_PHASE_PREPARE),
-                )
-            }
-            _ => unreachable!(),
-        };
-        task_ids.sort();
-        let inner = self.inner.clone();
-        let handle = tokio::runtime::Handle::current();
-        let permit = tokio::time::timeout_at(deadline, self.journal_io.clone().acquire_owned())
-            .await
-            .map_err(|_| {
-                common::error::Error::SandboxOperationDeadline(
-                    "waiting for terminal-result reader".into(),
-                )
-            })?
-            .context("terminal-result reader is closed")?;
-        let gate = self.operation_gate.clone();
-        let replay = tokio::task::spawn_blocking(move || -> Result<Option<SandboxResponse>> {
-            let _permit = permit;
-            let input_root = plan_path.parent().context("storage plan has no parent")?;
-            let missing = || {
-                if query {
-                    Err(common::error::Error::SandboxOperationNotFound(
-                        identity.operation_id.clone(),
-                    )
-                    .into())
-                } else {
-                    Ok(None)
-                }
-            };
-            let Some(journal) = OperationJournal::open_existing(input_root, &identity.sandbox_id)?
-            else {
-                return missing();
-            };
-            let Some(record) = journal.get(&identity.operation_id)? else {
-                return missing();
-            };
-            let matches = if query {
-                record.identity.sandbox_id == identity.sandbox_id
-                    && record.identity.kind == OperationKind::Suspend
-                    && record.identity.request.get("output_path")
-                        == identity.request.get("output_path")
-            } else {
-                record.identity == identity && record.task_ids == task_ids
-            };
-            if !matches || record.plan_path != plan_path {
-                return Err(common::error::Error::SandboxOperationPrecondition(
-                    "operation ID was reused with different inputs".into(),
-                )
-                .into());
-            }
-            if record.phase != Phase::Completed {
-                if query {
-                    return Err(common::error::Error::SandboxOperationPrecondition(
-                        "capture result is not complete".into(),
-                    )
-                    .into());
-                }
-                return Ok(None);
-            }
-            if record.identity.kind == OperationKind::Restore
-                && record.outcome == Some(Outcome::Activated)
-            {
-                let runtime = inner
-                    .try_read()
-                    .context("runtime is initializing; retry activated acknowledgment")?
-                    .get_runtime_instance()
-                    .and_then(|runtime| runtime.checkpoint_restore.clone());
-                if let Some(runtime) = runtime {
-                    handle.block_on(runtime.container_manager.commit_restore_tasks(
-                        &common::CheckpointContext {
-                            operation: record.clone(),
-                            deadline,
-                        },
-                    ))?;
-                }
-            }
-            gate.acknowledge_terminal(
-                &record.identity.operation_id,
-                record.outcome.context("terminal outcome is missing")?,
-            );
-            match (record.identity.kind, record.outcome) {
-                (OperationKind::Checkpoint, Some(Outcome::Resumed))
-                | (OperationKind::Suspend, Some(Outcome::Released)) => {
-                    Ok(Some(SandboxResponse::CheckpointSandbox))
-                }
-                (OperationKind::Restore, Some(Outcome::Activated)) => {
-                    if prepare {
-                        return Err(common::error::Error::SandboxOperationPrecondition(
-                            "restore already completed; prepare cannot be repeated".into(),
-                        )
-                        .into());
-                    }
-                    Ok(Some(SandboxResponse::RestoreSandbox(
-                        record
-                            .restore_result
-                            .context("terminal restore result is missing")?,
-                    )))
-                }
-                (_, Some(Outcome::FailedRunning | Outcome::FailedReleased | Outcome::Rejected)) => {
-                    Err(common::error::Error::SandboxOperationPrecondition(
-                        record
-                            .error
-                            .unwrap_or_else(|| "the operation failed".into()),
-                    )
-                    .into())
-                }
-                _ => Err(anyhow!("invalid terminal operation result")),
-            }
-        });
-        tokio::time::timeout_at(deadline, replay)
-            .await
-            .map_err(|_| {
-                common::error::Error::SandboxOperationDeadline("reading terminal result".into())
-            })?
-            .context("terminal-result reader failed")?
     }
 
     #[instrument(parent = &*(ROOTSPAN))]
