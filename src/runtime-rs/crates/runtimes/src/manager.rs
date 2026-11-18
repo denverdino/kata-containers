@@ -296,6 +296,7 @@ pub struct RuntimeHandlerManager {
     inner: Arc<RwLock<RuntimeHandlerManagerInner>>,
     operation_gate: Arc<common::snapshot::operation::OperationGate>,
     journal_io: Arc<tokio::sync::Semaphore>,
+    restore_expiry: Arc<crate::snapshot::RestoreExpiry>,
 }
 
 // todo: a more detailed impl for fmt::Debug
@@ -313,6 +314,7 @@ impl RuntimeHandlerManager {
             operation_gate: inner.operation_gate.clone(),
             inner: Arc::new(RwLock::new(inner)),
             journal_io: Arc::new(tokio::sync::Semaphore::new(1)),
+            restore_expiry: Default::default(),
         })
     }
 
@@ -601,22 +603,31 @@ impl RuntimeHandlerManager {
                 let config = restore.sandbox_config.clone();
                 let initialization = async move {
                     let mut inner = tokio::time::timeout_at(deadline, inner.write()).await?;
-                    tokio::time::timeout_at(deadline, inner.try_init(config, None, &runtime_options))
-                        .await??;
+                    tokio::time::timeout_at(
+                        deadline,
+                        inner.try_init(config, None, &runtime_options),
+                    )
+                    .await??;
                     inner
                         .get_runtime_instance()
                         .and_then(|runtime| runtime.checkpoint_restore.clone())
-                        .ok_or_else(|| Error::SandboxOperationUnsupported(
-                            "checkpoint/restore transaction is not installed for this profile".into(),
-                        ).into())
+                        .ok_or_else(|| {
+                            Error::SandboxOperationUnsupported(
+                                "checkpoint/restore transaction is not installed for this profile"
+                                    .into(),
+                            )
+                            .into()
+                        })
                 };
                 return crate::snapshot::restore(
                     initialization,
                     self.operation_gate.clone(),
                     self.journal_io.clone(),
+                    self.restore_expiry.clone(),
                     *restore.clone(),
                     deadline,
-                ).await;
+                )
+                .await;
             }
         }
         let inner = tokio::time::timeout_at(deadline, self.inner.read())
@@ -656,6 +667,7 @@ impl RuntimeHandlerManager {
                     std::future::ready(Ok(runtime)),
                     self.operation_gate.clone(),
                     self.journal_io.clone(),
+                    self.restore_expiry.clone(),
                     *request,
                     deadline,
                 )
@@ -1681,6 +1693,7 @@ mod tests {
         unknown_validation: bool,
         fail_inventory: bool,
         fail_restore_commit: std::sync::atomic::AtomicBool,
+        fail_restore_cleanup: bool,
     }
 
     impl CheckpointScript {
@@ -1805,6 +1818,7 @@ mod tests {
         }
         async fn cleanup_restore_sandbox(&self, _: &common::CheckpointContext) -> Result<()> {
             self.record("cleanup-restore");
+            anyhow::ensure!(!self.fail_restore_cleanup, "cleanup reply lost");
             Ok(())
         }
     }
@@ -2015,6 +2029,7 @@ mod tests {
                 },
                 gate.clone(),
                 Arc::new(tokio::sync::Semaphore::new(1)),
+                Default::default(),
                 request,
                 tokio::time::Instant::now() + std::time::Duration::from_secs(5),
             )
@@ -2060,6 +2075,7 @@ mod tests {
             },
             manager.operation_gate.clone(),
             manager.journal_io.clone(),
+            manager.restore_expiry.clone(),
             request,
             deadline,
         ));
@@ -2108,6 +2124,7 @@ mod tests {
                 },
                 manager.operation_gate.clone(),
                 manager.journal_io.clone(),
+                manager.restore_expiry.clone(),
                 request,
                 tokio::time::Instant::now() + std::time::Duration::from_secs(5),
             )
@@ -2187,6 +2204,7 @@ mod tests {
                 },
                 gate.clone(),
                 Arc::new(tokio::sync::Semaphore::new(1)),
+                Default::default(),
                 request,
                 tokio::time::Instant::now() + std::time::Duration::from_secs(5),
             )
@@ -2257,6 +2275,7 @@ mod tests {
                 },
                 manager.operation_gate.clone(),
                 manager.journal_io.clone(),
+                manager.restore_expiry.clone(),
                 request.clone(),
                 tokio::time::Instant::now() + std::time::Duration::from_secs(5),
             ));
@@ -2275,6 +2294,7 @@ mod tests {
             mutation.finish();
             preparation.await.unwrap();
             initialization.await.unwrap();
+            let expiry = manager.restore_expiry.task_id().unwrap();
 
             for _ in 0..2 {
                 manager
@@ -2285,6 +2305,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(manager.operation_gate.status().phase, Some(Phase::Prepared));
                 assert!(manager.operation_gate.mutation().is_err());
+                assert_eq!(manager.restore_expiry.task_id(), Some(expiry));
             }
             assert_eq!(
                 script.steps(),
@@ -2302,6 +2323,7 @@ mod tests {
                 .handler_sandbox_message(SandboxRequest::RestoreSandbox(Box::new(request.clone())))
                 .await;
             assert_eq!(completion.is_err(), lose_commit);
+            assert_eq!(manager.restore_expiry.task_id(), None);
             let journal = OperationJournal::open(root.path(), "sandbox").unwrap();
             assert_eq!(
                 journal.get("restore-1").unwrap().unwrap().outcome,
@@ -2338,6 +2360,88 @@ mod tests {
                     .count(),
                 if lose_commit { 2 } else { 1 }
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_restore_expiry_checks_the_current_journal() {
+        use common::snapshot::operation::{OperationJournal, Outcome, Phase};
+        for (complete_first, cleanup_fails) in [(false, false), (false, true), (true, false)] {
+            let root = tempfile::tempdir().unwrap();
+            let script = Arc::new(CheckpointScript {
+                fail_restore_cleanup: cleanup_fails,
+                ..Default::default()
+            });
+            let manager = checkpoint_manager(script.clone()).await;
+            let mut request = retryable_restore(root.path());
+            manager
+                .handler_sandbox_message(SandboxRequest::RestoreSandbox(Box::new(request.clone())))
+                .await
+                .unwrap();
+            let runtime = manager
+                .inner
+                .read()
+                .await
+                .get_runtime_instance()
+                .unwrap()
+                .checkpoint_restore
+                .clone()
+                .unwrap();
+            let journal = OperationJournal::open(root.path(), "sandbox").unwrap();
+            let mut expired = journal.get("restore-1").unwrap().unwrap();
+            expired.deadline_unix_ms = 0;
+            drop(journal);
+
+            request.options.insert(
+                common::RESTORE_PHASE_OPTION.into(),
+                common::RESTORE_PHASE_COMPLETE.into(),
+            );
+            if complete_first {
+                manager
+                    .handler_sandbox_message(SandboxRequest::RestoreSandbox(Box::new(
+                        request.clone(),
+                    )))
+                    .await
+                    .unwrap();
+            }
+            // Exercise the expiry worker with an elapsed deadline independently
+            // of the clock used by the in-flight Complete request.
+            crate::snapshot::expire_restore(
+                runtime,
+                manager.operation_gate.clone(),
+                manager.journal_io.clone(),
+                root.path().into(),
+                expired,
+            )
+            .await;
+            let journal = OperationJournal::open(root.path(), "sandbox").unwrap();
+            let record = journal.get("restore-1").unwrap().unwrap();
+            let steps = script.steps();
+            if complete_first {
+                assert_eq!(record.outcome, Some(Outcome::Activated));
+                assert_eq!(manager.operation_gate.status().phase, None);
+                assert!(!steps.contains(&"cleanup-restore"));
+            } else if cleanup_fails {
+                assert_eq!(record.phase, Phase::Prepared);
+                assert!(record.uncertain);
+                assert_eq!(
+                    manager.operation_gate.status().phase,
+                    Some(Phase::OutcomeUnknown)
+                );
+                assert!(!steps.contains(&"activate-restore"));
+            } else {
+                assert_eq!(record.outcome, Some(Outcome::FailedReleased));
+                assert_eq!(
+                    manager.operation_gate.status().phase,
+                    Some(Phase::Completed)
+                );
+                drop(journal);
+                assert!(manager
+                    .handler_sandbox_message(SandboxRequest::RestoreSandbox(Box::new(request)))
+                    .await
+                    .is_err());
+                assert!(!script.steps().contains(&"activate-restore"));
+            }
         }
     }
 

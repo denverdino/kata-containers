@@ -5,7 +5,7 @@
 use std::{
     convert::TryInto,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -22,7 +22,7 @@ use common::{
     types::{CheckpointSandboxRequest, SandboxRequest, SandboxResponse},
     CheckpointContext, CheckpointRestoreRuntime,
 };
-use tokio::time::Instant;
+use tokio::{task::JoinHandle, time::Instant};
 
 const CLEANUP_BUDGET: Duration = Duration::from_secs(20);
 
@@ -186,10 +186,49 @@ fn terminal_response(record: OperationRecord, failure: &str) -> Result<SandboxRe
     }
 }
 
+#[derive(Default)]
+pub(crate) struct RestoreExpiry {
+    pending: Mutex<Option<(String, JoinHandle<()>)>>,
+}
+
+impl RestoreExpiry {
+    fn schedule(&self, operation_id: &str, start: impl FnOnce() -> JoinHandle<()>) {
+        let mut pending = self.pending.lock().expect("restore expiry lock poisoned");
+        if pending
+            .as_ref()
+            .is_some_and(|(id, task)| id == operation_id && !task.is_finished())
+        {
+            return;
+        }
+        if let Some((_, previous)) = pending.replace((operation_id.to_owned(), start())) {
+            previous.abort();
+        }
+    }
+
+    fn cancel(&self, operation_id: &str) {
+        let mut pending = self.pending.lock().expect("restore expiry lock poisoned");
+        if pending.as_ref().is_some_and(|(id, _)| id == operation_id) {
+            if let Some((_, task)) = pending.take() {
+                task.abort();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn task_id(&self) -> Option<tokio::task::Id> {
+        self.pending
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, task)| task.id())
+    }
+}
+
 pub(crate) async fn restore<F>(
     runtime: F,
     gate: Arc<OperationGate>,
     journal_io: Arc<tokio::sync::Semaphore>,
+    expiry: Arc<RestoreExpiry>,
     request: common::types::RestoreSandboxRequest,
     deadline: Instant,
 ) -> Result<SandboxResponse>
@@ -197,8 +236,9 @@ where
     F: std::future::Future<Output = Result<CheckpointRestoreRuntime>> + Send + 'static,
 {
     let identity = OperationIdentity::restore(&request)?;
-    let plan_path = request
-        .validate()?
+    let options = request.validate()?;
+    let stage = options.stage;
+    let plan_path = options
         .storage_plan
         .context("restore requires storage-plan")?;
     let permit = tokio::time::timeout_at(deadline, journal_io.clone().acquire_owned()).await??;
@@ -281,20 +321,31 @@ where
             }
         };
         handle.block_on(async move {
-            let response =
-                run_restore(&runtime, &mut journal, &request, record, fence, deadline).await?;
-            if request.validate()?.stage == common::snapshot::RestoreStage::Prepare {
-                let record = journal
-                    .get(
-                        request
-                            .options
-                            .get(common::snapshot::OPERATION_ID_OPTION)
-                            .context("missing operation ID")?,
-                    )?
-                    .context("restore record disappeared")?;
-                schedule_restore_expiry(runtime, gate, journal_io, input_root, record);
+            let operation_id = record.identity.operation_id.clone();
+            let result = run_restore(
+                &runtime,
+                &mut journal,
+                &request,
+                record,
+                fence,
+                deadline,
+                &expiry,
+            )
+            .await;
+            if matches!(gate.status().phase, None | Some(Phase::Completed)) {
+                expiry.cancel(&operation_id);
             }
-            Ok(response)
+            if result.is_ok() && stage == common::snapshot::RestoreStage::Prepare {
+                let record = journal
+                    .get(&operation_id)?
+                    .context("restore record disappeared")?;
+                expiry.schedule(&operation_id, || {
+                    tokio::spawn(expire_restore(
+                        runtime, gate, journal_io, input_root, record,
+                    ))
+                });
+            }
+            result
         })
     });
     tokio::time::timeout_at(deadline, worker)
@@ -303,62 +354,59 @@ where
         .context("restore supervisor failed")?
 }
 
-fn schedule_restore_expiry(
+pub(super) async fn expire_restore(
     runtime: CheckpointRestoreRuntime,
     gate: Arc<OperationGate>,
     journal_io: Arc<tokio::sync::Semaphore>,
-    input_root: std::path::PathBuf,
+    input_root: PathBuf,
     record: OperationRecord,
 ) {
-    tokio::spawn(async move {
-        let remaining = match unix_ms() {
-            Ok(now) => record.deadline_unix_ms.saturating_sub(now),
-            Err(_) => 0,
-        };
-        tokio::time::sleep_until(Instant::now() + Duration::from_millis(remaining)).await;
-        let deadline = Instant::now() + CLEANUP_BUDGET;
-        let Ok(Ok(permit)) = tokio::time::timeout_at(deadline, journal_io.acquire_owned()).await
-        else {
-            return;
-        };
-        let Ok(fence) = gate.begin(&record.identity.operation_id, deadline).await else {
-            return;
-        };
-        let handle = tokio::runtime::Handle::current();
-        let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            handle.block_on(async move {
-                let mut journal = OperationJournal::open(&input_root, &record.identity.sandbox_id)?;
-                let current = journal
-                    .get(&record.identity.operation_id)?
-                    .context("prepared restore record disappeared")?;
-                if current.phase != Phase::Prepared {
-                    fence.reject_admission();
-                    return Ok::<_, anyhow::Error>(());
-                }
-                let context = CheckpointContext {
-                    operation: current,
-                    deadline,
-                };
-                runtime.sandbox.cleanup_restore_sandbox(&context).await?;
-                journal.advance(
-                    &record.identity.operation_id,
-                    Phase::Completed,
-                    Some(Outcome::FailedReleased),
-                    Some("prepared restore lease expired".into()),
-                )?;
-                fence.finish(Some(Phase::Completed));
-                Ok(())
-            })
+    let remaining = match unix_ms() {
+        Ok(now) => record.deadline_unix_ms.saturating_sub(now),
+        Err(_) => 0,
+    };
+    tokio::time::sleep_until(Instant::now() + Duration::from_millis(remaining)).await;
+    let deadline = Instant::now() + CLEANUP_BUDGET;
+    let Ok(Ok(permit)) = tokio::time::timeout_at(deadline, journal_io.acquire_owned()).await else {
+        return;
+    };
+    let Ok(fence) = gate.begin(&record.identity.operation_id, deadline).await else {
+        return;
+    };
+    let handle = tokio::runtime::Handle::current();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        handle.block_on(async move {
+            let mut journal = OperationJournal::open(&input_root, &record.identity.sandbox_id)?;
+            let current = journal
+                .get(&record.identity.operation_id)?
+                .context("prepared restore record disappeared")?;
+            if current.phase != Phase::Prepared {
+                fence.reject_admission();
+                return Ok::<_, anyhow::Error>(());
+            }
+            let context = CheckpointContext {
+                operation: current,
+                deadline,
+            };
+            cleanup_failed_restore(
+                &runtime,
+                &mut journal,
+                context,
+                fence,
+                anyhow::anyhow!("prepared restore lease expired"),
+            )
+            .await?;
+            Ok(())
         })
-        .await;
-        if !matches!(result, Ok(Ok(()))) {
-            error!(
-                sl!(),
-                "prepared restore cleanup did not complete: {:?}", result
-            );
-        }
-    });
+    })
+    .await;
+    if !matches!(result, Ok(Ok(()))) {
+        error!(
+            sl!(),
+            "prepared restore cleanup did not complete: {:?}", result
+        );
+    }
 }
 
 async fn run_restore(
@@ -368,6 +416,7 @@ async fn run_restore(
     record: OperationRecord,
     fence: OperationFence,
     caller_deadline: Instant,
+    expiry: &RestoreExpiry,
 ) -> Result<SandboxResponse> {
     use common::snapshot::RestoreStage;
     let stage = request.validate()?.stage;
@@ -522,6 +571,7 @@ async fn run_restore(
         Err(error) => return fail_restore(runtime, journal, context, fence, error).await,
     };
     context.operation = journal.advance(&id, Phase::Completed, Some(Outcome::Activated), None)?;
+    expiry.cancel(&id);
     runtime
         .container_manager
         .commit_restore_tasks(&context)
@@ -538,6 +588,16 @@ async fn fail_restore(
     error: anyhow::Error,
 ) -> Result<SandboxResponse> {
     context.deadline = Instant::now() + CLEANUP_BUDGET;
+    Err(cleanup_failed_restore(runtime, journal, context, fence, error).await?)
+}
+
+async fn cleanup_failed_restore(
+    runtime: &CheckpointRestoreRuntime,
+    journal: &mut OperationJournal,
+    context: CheckpointContext,
+    fence: OperationFence,
+    error: anyhow::Error,
+) -> Result<anyhow::Error> {
     let id = &context.operation.identity.operation_id;
     match runtime.sandbox.cleanup_restore_sandbox(&context).await {
         Ok(()) => {
@@ -548,7 +608,7 @@ async fn fail_restore(
                 Some(error_text(&error)),
             )?;
             fence.finish(Some(Phase::Completed));
-            Err(error)
+            Ok(error)
         }
         Err(cleanup) => {
             journal.advance(id, Phase::OutcomeUnknown, None, Some(error_text(&cleanup)))?;
