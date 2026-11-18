@@ -5,7 +5,7 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::{CString, OsStr},
-    fs::{File, OpenOptions},
+    fs::{File, Metadata, OpenOptions},
     io::{Read, Write},
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt},
@@ -40,7 +40,48 @@ pub(super) struct StorageDescriptor {
 pub(crate) struct LoadedStorage {
     root: SnapshotSource,
     pub(super) descriptor: StorageDescriptor,
-    files: HashMap<String, File>,
+    document: AdmittedFile,
+    files: HashMap<String, AdmittedFile>,
+}
+
+struct AdmittedFile {
+    file: File,
+    metadata: Metadata,
+}
+
+impl AdmittedFile {
+    fn verify_current(&self, directory: &File, name: &str) -> Result<()> {
+        let path = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join(name);
+        let current = std::fs::symlink_metadata(path).context("stat admitted storage file")?;
+        ensure!(
+            current.is_file()
+                && current.uid() == unsafe { libc::geteuid() }
+                && current.mode() & 0o022 == 0
+                && current.nlink() == 1,
+            "admitted storage file is not privately controlled: {name}"
+        );
+        let admitted = &self.metadata;
+        ensure!(
+            current.dev() == admitted.dev()
+                && current.ino() == admitted.ino()
+                && current.len() == admitted.len()
+                && current.mode() == admitted.mode()
+                && current.mtime() == admitted.mtime()
+                && current.mtime_nsec() == admitted.mtime_nsec()
+                && current.ctime() == admitted.ctime()
+                && current.ctime_nsec() == admitted.ctime_nsec(),
+            "admitted storage file changed: {name}"
+        );
+        Ok(())
+    }
+}
+
+fn descriptor_name(fidelity: Fidelity) -> &'static str {
+    if fidelity == Fidelity::Volumes {
+        "volumes.json"
+    } else {
+        "storage.json"
+    }
 }
 
 fn budget(deadline: Instant) -> Result<()> {
@@ -155,7 +196,7 @@ impl StorageDescriptor {
         root: &SnapshotSource,
         check_capture_shape: bool,
         deadline: Instant,
-    ) -> Result<HashMap<String, File>> {
+    ) -> Result<HashMap<String, AdmittedFile>> {
         self.validate()?;
         verify_root(root)?;
         let mut files = HashMap::new();
@@ -176,7 +217,7 @@ impl StorageDescriptor {
                     "storage archive changed before sealing"
                 );
             }
-            files.insert(record.resource_id.clone(), file);
+            files.insert(record.resource_id.clone(), AdmittedFile { file, metadata });
         }
         root.verify_current()?;
         Ok(files)
@@ -192,12 +233,7 @@ impl StorageDescriptor {
             bytes.len() as u64 <= MAX_DESCRIPTOR,
             "storage descriptor exceeds limit"
         );
-        let name = if self.plan.fidelity == Fidelity::Volumes {
-            "volumes.json"
-        } else {
-            "storage.json"
-        };
-        seal_document(root, name, &bytes, deadline)
+        seal_document(root, descriptor_name(self.plan.fidelity), &bytes, deadline)
     }
 
     pub fn volumes(&self) -> Self {
@@ -269,18 +305,14 @@ impl LoadedStorage {
     pub fn load(root: SnapshotSource, expected: &StoragePlan, deadline: Instant) -> Result<Self> {
         budget(deadline)?;
         verify_root(&root)?;
-        let name = if expected.fidelity == Fidelity::Volumes {
-            "volumes.json"
-        } else {
-            "storage.json"
-        };
-        let file = open_child(&root.handle, name, false)?;
+        let file = open_child(&root.handle, descriptor_name(expected.fidelity), false)?;
+        let metadata = file.metadata()?;
         ensure!(
-            file.metadata()?.len() <= MAX_DESCRIPTOR,
+            metadata.len() <= MAX_DESCRIPTOR,
             "storage descriptor exceeds limit"
         );
         let mut bytes = Vec::new();
-        file.take(MAX_DESCRIPTOR + 1).read_to_end(&mut bytes)?;
+        (&file).take(MAX_DESCRIPTOR + 1).read_to_end(&mut bytes)?;
         ensure!(
             bytes.len() as u64 <= MAX_DESCRIPTOR,
             "storage descriptor grew beyond limit"
@@ -306,15 +338,35 @@ impl LoadedStorage {
             "storage descriptor differs from admitted plan"
         );
         descriptor.plan.fidelity = expected.fidelity;
-        // Portable manifests check logical size. Capture-time mtimes are local
-        // provenance; transport's SHA-256 check covers reconstructed bytes.
+        // Portable manifests check logical size. The per-operation metadata
+        // describes the admitted local files, including reconstructed archives.
         let files = descriptor.open_archives(&root, false, deadline)?;
         budget(deadline)?;
         Ok(Self {
             root,
             descriptor,
+            document: AdmittedFile { file, metadata },
             files,
         })
+    }
+
+    /// Check the paths still name the objects pinned at admission. Use the
+    /// admitted descriptor and archives for the rest of this Prepare call.
+    pub(super) fn verify_current(&self, deadline: Instant) -> Result<()> {
+        budget(deadline)?;
+        verify_root(&self.root)?;
+        self.document.verify_current(
+            &self.root.handle,
+            descriptor_name(self.descriptor.plan.fidelity),
+        )?;
+        for record in &self.descriptor.archives {
+            budget(deadline)?;
+            let (directory, name) = record.path.split_once('/').unwrap();
+            let directory = open_child(&self.root.handle, directory, true)?;
+            self.files[&record.resource_id].verify_current(&directory, name)?;
+        }
+        self.root.verify_current()?;
+        budget(deadline)
     }
 
     pub fn rootfs(&self, task: &str, deadline: Instant) -> Result<Option<RootfsRestore>> {
@@ -346,7 +398,7 @@ impl LoadedStorage {
             archive: OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
-                .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?,
+                .open(format!("/proc/self/fd/{}", file.file.as_raw_fd()))?,
             deadline,
         }))
     }
@@ -400,7 +452,7 @@ impl LoadedStorage {
             budget(deadline)?;
             let target = &destinations[&record.resource_id];
             archive::extract(
-                self.files.get_mut(&record.resource_id).unwrap(),
+                &mut self.files.get_mut(&record.resource_id).unwrap().file,
                 target,
                 false,
                 deadline,
@@ -674,6 +726,45 @@ mod tests {
                 LoadedStorage::load(output, &plan, deadline).is_err(),
                 "accepted {} mutation",
                 mutation
+            );
+        }
+    }
+
+    #[test]
+    fn checkpoint_storage_rejects_changes_between_admission_and_prepare() {
+        for (path, mutation) in [
+            ("storage.json", "replace"),
+            ("fs/data.tar", "replace"),
+            ("fs/data.tar", "truncate"),
+            ("fs/data.tar", "permissions"),
+            ("fs/data.tar", "hardlink"),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let (plan, output, deadline) = fixture(temporary.path());
+            let loaded = LoadedStorage::load(output.clone(), &plan, deadline).unwrap();
+            loaded.verify_current(deadline).unwrap();
+            let path = output.path.join(path);
+            match mutation {
+                "replace" => {
+                    let contents = fs::read(&path).unwrap();
+                    fs::rename(&path, output.path.join("original")).unwrap();
+                    fs::write(&path, contents).unwrap();
+                }
+                "truncate" => OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_len(512)
+                    .unwrap(),
+                "permissions" => {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap()
+                }
+                "hardlink" => fs::hard_link(&path, output.path.join("alias")).unwrap(),
+                _ => unreachable!(),
+            }
+            assert!(
+                loaded.verify_current(deadline).is_err(),
+                "accepted {mutation} of {path:?}"
             );
         }
     }

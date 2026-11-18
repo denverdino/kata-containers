@@ -421,6 +421,7 @@ struct Restore {
     operation_id: String,
     root: SnapshotSource,
     manifest: Manifest,
+    storage: Option<LoadedStorage>,
     prepared: Option<RestoreSandboxInfo>,
     started: bool,
     released: bool,
@@ -900,7 +901,7 @@ impl SandboxCheckpointRestore for KataSnapshot {
         ensure!(owner.is_none(), "restore already has a native owner");
         let root = SnapshotSource::open(Path::new(&req.checkpoint_path), false)?;
         let options = RestoreOptions::parse(&req.options)?;
-        let manifest = if context.operation.plan.fidelity == Fidelity::Memory {
+        let (manifest, storage) = if context.operation.plan.fidelity == Fidelity::Memory {
             let manifest = Manifest::load_admitted(
                 &root,
                 options.transferred_snapshot,
@@ -930,12 +931,13 @@ impl SandboxCheckpointRestore for KataSnapshot {
                 )?)?;
                 saved.validate_request(task, &spec)?;
             }
-            LoadedStorage::load(root.clone(), &manifest.plan, context.deadline.into_std())?;
+            let storage =
+                LoadedStorage::load(root.clone(), &manifest.plan, context.deadline.into_std())?;
             ensure!(
                 self.assets.set(manifest.assets.clone()).is_ok(),
                 "restore asset receipt is already owned"
             );
-            manifest
+            (manifest, storage)
         } else {
             // Data-only restore is independent of VM state and supports a new
             // destination activation using its declared current resources.
@@ -944,24 +946,26 @@ impl SandboxCheckpointRestore for KataSnapshot {
                 &context.operation.plan,
                 context.deadline.into_std(),
             )?;
-            Manifest {
+            let manifest = Manifest {
                 version: 1,
                 cache_boot_id: None,
                 sandbox_id: req.sandbox_config.sandbox_id.clone(),
                 backend: self.sandbox.snapshot_backend().await,
                 generation: context.operation.sequence,
                 config: serde_json::Value::Null,
-                plan: storage.descriptor.plan,
+                plan: storage.descriptor.plan.clone(),
                 tasks: vec![],
                 device_ids: vec![],
                 assets: vec![],
                 native_files: Default::default(),
-            }
+            };
+            (manifest, storage)
         };
         *owner = Some(Restore {
             operation_id: context.operation.identity.operation_id.clone(),
             root,
             manifest,
+            storage: Some(storage),
             prepared: None,
             started: false,
             released: false,
@@ -996,11 +1000,8 @@ impl SandboxCheckpointRestore for KataSnapshot {
             "partial restore requires supervised cleanup"
         );
         session.started = true;
-        let mut storage = LoadedStorage::load(
-            session.root.clone(),
-            &session.manifest.plan,
-            context.deadline.into_std(),
-        )?;
+        let mut storage = session.storage.take().context("admitted storage was lost")?;
+        storage.verify_current(context.deadline.into_std())?;
         if session.manifest.plan.fidelity == Fidelity::Memory {
             self.sandbox
                 .prepare_memory_host(session.manifest.device_ids.clone())
@@ -1123,6 +1124,7 @@ impl SandboxCheckpointRestore for KataSnapshot {
         if session.released {
             return Ok(());
         }
+        session.storage.take();
         self.sandbox.snapshot_retire();
         self.containers.abort_memory_tasks(context.deadline).await?;
         if session.manifest.plan.fidelity == Fidelity::Memory {
