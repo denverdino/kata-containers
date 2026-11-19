@@ -26,6 +26,15 @@ use tokio::{task::JoinHandle, time::Instant};
 
 const CLEANUP_BUDGET: Duration = Duration::from_secs(20);
 
+fn capture_phase(identity: &OperationIdentity, phase: &str, started: Instant) {
+    slog::info!(slog_scope::logger(), "sandbox capture journal phase";
+        "sandbox_id" => identity.sandbox_id.as_str(),
+        "operation_id" => identity.operation_id.as_str(),
+        "phase" => phase,
+        "duration_ms" => started.elapsed().as_secs_f64() * 1000.0,
+    );
+}
+
 pub(crate) async fn replay_result(
     req: &SandboxRequest,
     gate: Arc<OperationGate>,
@@ -107,11 +116,16 @@ pub(crate) async fn replay_result(
                 Ok(None)
             }
         };
-        let Some(journal) = OperationJournal::open_existing(input_root, &identity.sandbox_id)?
-        else {
-            return missing();
+        let started = Instant::now();
+        let journal = OperationJournal::open_existing(input_root, &identity.sandbox_id)?;
+        let record = match &journal {
+            Some(journal) => journal.get(&identity.operation_id)?,
+            None => None,
         };
-        let Some(record) = journal.get(&identity.operation_id)? else {
+        if identity.kind != OperationKind::Restore && !query {
+            capture_phase(&identity, "lookup", started);
+        }
+        let Some(record) = record else {
             return missing();
         };
         let matches = if query {
@@ -652,7 +666,9 @@ pub(crate) async fn checkpoint(
             let input_root = Path::new(&plan_path)
                 .parent()
                 .context("storage plan has no parent")?;
+            let started = Instant::now();
             let mut journal = OperationJournal::open(input_root, &identity.sandbox_id)?;
+            capture_phase(&identity, "open", started);
             let remaining = deadline.saturating_duration_since(Instant::now());
             let end = unix_ms()?
                 .checked_add(remaining.as_millis().try_into()?)
@@ -662,6 +678,7 @@ pub(crate) async fn checkpoint(
                 .iter()
                 .map(|task| task.task_id.clone())
                 .collect();
+            let started = Instant::now();
             let record = match journal.admit(identity, Path::new(&plan_path), &tasks, end) {
                 Ok(record) => record,
                 Err(error) if error.is::<AdmissionRejected>() => {
@@ -670,6 +687,7 @@ pub(crate) async fn checkpoint(
                 }
                 Err(error) => return Err(error),
             };
+            capture_phase(&record.identity, "admit", started);
             run_checkpoint(&runtime, &mut journal, request, record, fence, deadline).await
         })
     });
@@ -726,6 +744,7 @@ async fn run_checkpoint(
             .into());
         }
         if context.operation.phase == Phase::Admitted {
+            let started = Instant::now();
             let preflight: Result<()> = async {
                 require_budget(&context)?;
                 runtime
@@ -759,7 +778,10 @@ async fn run_checkpoint(
                 fence.reject_admission();
                 return Err(error);
             }
+            capture_phase(&context.operation.identity, "preflight", started);
+            let started = Instant::now();
             context.operation = journal.advance(&operation_id, Phase::Capturing, None, None)?;
+            capture_phase(&context.operation.identity, "capturing", started);
             fence.set_phase(Phase::Capturing);
         } else {
             // Recover only local task metadata; no task state may change here.
@@ -783,13 +805,17 @@ async fn run_checkpoint(
         }
         // If this sync fails, retain the hold and the closed gate. Cleanup
         // cannot assume that a visible candidate is unsealed.
+        let started = Instant::now();
         context.operation = journal.advance(&operation_id, Phase::Sealed, None, None)?;
+        capture_phase(&context.operation.identity, "sealed", started);
         fence.set_phase(Phase::Sealed);
     }
 
     context.deadline = Instant::now() + CLEANUP_BUDGET;
     if context.operation.phase == Phase::Sealed {
+        let started = Instant::now();
         context.operation = journal.advance(&operation_id, Phase::Finishing, None, None)?;
+        capture_phase(&context.operation.identity, "finishing", started);
         fence.set_phase(Phase::Finishing);
     }
     anyhow::ensure!(
@@ -823,7 +849,9 @@ async fn run_checkpoint(
         SourceDisposition::Resume => Outcome::Resumed,
         SourceDisposition::Release => Outcome::Released,
     };
-    journal.advance(&operation_id, Phase::Completed, Some(outcome), None)?;
+    let started = Instant::now();
+    let completed = journal.advance(&operation_id, Phase::Completed, Some(outcome), None)?;
+    capture_phase(&completed.identity, "completed", started);
     fence.finish(if disposition == SourceDisposition::Resume {
         None
     } else {
