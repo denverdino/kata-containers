@@ -19,6 +19,7 @@ pub(crate) struct BoundStorageResource {
     pub source: SnapshotSource,
     pub destinations: Vec<(String, PathBuf)>,
     location: SnapshotLocation,
+    aliases: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -89,6 +90,12 @@ impl BoundStoragePlan {
                         resource
                             .destinations
                             .push((task.clone(), binding.mount.destination));
+                        let path = binding.mount.source.registered_path();
+                        if path != resource.source.registered_path()
+                            && !resource.aliases.iter().any(|alias| alias.as_path() == path)
+                        {
+                            resource.aliases.push(path.to_owned());
+                        }
                     }
                     None => {
                         resources.insert(
@@ -98,6 +105,7 @@ impl BoundStoragePlan {
                                 location: mounts.location(&binding.mount.source)?,
                                 source: binding.mount.source,
                                 destinations: vec![(task.clone(), binding.mount.destination)],
+                                aliases: Vec::new(),
                             },
                         );
                     }
@@ -131,6 +139,27 @@ impl BoundStoragePlan {
             }
         }
         Ok(Self { resources })
+    }
+
+    pub fn verify_current(&self) -> Result<()> {
+        let mounts = SnapshotMountTable::read()?;
+        for resource in &self.resources {
+            resource.source.verify_registration()?;
+            mounts.reject_nested_mounts(&resource.source)?;
+            ensure!(
+                mounts.location(&resource.source)? == resource.location,
+                "snapshot backing location changed after storage resolution"
+            );
+            for path in &resource.aliases {
+                let alias = SnapshotSource::open(path, resource.source.readonly)?;
+                ensure!(
+                    resource.source.same_object(&alias)?,
+                    "shared snapshot source path was rebound"
+                );
+                mounts.reject_nested_mounts(&alias)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn validate_output(&self, output: &Path) -> Result<()> {
@@ -188,6 +217,26 @@ mod tests {
                 source: SnapshotSource::open(path, false).unwrap(),
             },
         }
+    }
+
+    #[test]
+    fn snapshot_source_rejects_redirect_to_an_alias_of_the_same_inode() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("original");
+        let replacement = directory.path().join("replacement");
+        let alias = directory.path().join("alias");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(original.join("state"), b"saved").unwrap();
+        std::fs::hard_link(original.join("state"), replacement.join("state")).unwrap();
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+        let source = SnapshotSource::open(&alias.join("state"), false).unwrap();
+        source.verify_registration().unwrap();
+
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+        let error = source.verify_registration().unwrap_err();
+        assert!(error.to_string().contains("source path was rebound"));
     }
 
     #[test]
@@ -261,6 +310,21 @@ mod tests {
         let mut rebound = bindings();
         rebound[1].1[1] = binding("state", "/data", &directory.path().join("main"));
         assert!(BoundStoragePlan::resolve(&plan, &tasks, rebound).is_err());
+
+        let alias = directory.path().join("shared-alias");
+        let replacement = directory.path().join("replacement");
+        std::fs::create_dir_all(replacement.join("state")).unwrap();
+        std::os::unix::fs::symlink(directory.path(), &alias).unwrap();
+        let mut aliased = bindings();
+        aliased[1].1[1] = binding("state", "/data", &alias.join("state"));
+        let resolved = BoundStoragePlan::resolve(&plan, &tasks, aliased).unwrap();
+        std::fs::write(directory.path().join("state/restored"), b"restored").unwrap();
+        resolved.verify_current().unwrap();
+
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+        let error = resolved.verify_current().unwrap_err();
+        assert!(error.to_string().contains("source path was rebound"));
     }
 
     #[test]

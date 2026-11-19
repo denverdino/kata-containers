@@ -159,6 +159,7 @@ pub struct SnapshotSource {
     pub path: PathBuf,
     pub handle: Arc<File>,
     pub readonly: bool,
+    registered_path: Option<PathBuf>,
 }
 
 impl SnapshotSource {
@@ -182,10 +183,15 @@ impl SnapshotSource {
             "snapshot source changed while opening"
         );
         Ok(Self {
+            registered_path: (path != canonical.as_path()).then(|| path.to_path_buf()),
             path: canonical,
             handle: Arc::new(handle),
             readonly,
         })
+    }
+
+    pub fn registered_path(&self) -> &Path {
+        self.registered_path.as_deref().unwrap_or(&self.path)
     }
 
     pub fn same_object(&self, other: &Self) -> Result<bool> {
@@ -201,6 +207,21 @@ impl SnapshotSource {
             pinned.dev() == current.dev() && pinned.ino() == current.ino(),
             "registered snapshot source was replaced"
         );
+        Ok(())
+    }
+
+    pub fn verify_registration(&self) -> Result<()> {
+        self.verify_current()?;
+        if let Some(path) = &self.registered_path {
+            let pinned = self.handle.metadata()?;
+            let current = std::fs::symlink_metadata(path)?;
+            ensure!(
+                pinned.dev() == current.dev()
+                    && pinned.ino() == current.ino()
+                    && path.canonicalize()? == self.path,
+                "registered snapshot source path was rebound"
+            );
+        }
         Ok(())
     }
 }

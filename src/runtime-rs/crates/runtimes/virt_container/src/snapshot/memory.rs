@@ -1006,10 +1006,10 @@ impl SandboxCheckpointRestore for KataSnapshot {
             self.sandbox
                 .prepare_memory_host(session.manifest.device_ids.clone())
                 .await?;
-            self.containers
+            let bound = self
+                .containers
                 .prepare_memory_tasks(&req.tasks, &session.manifest.tasks, &mut storage, context)
                 .await?;
-            let bound = self.containers.resolve_checkpoint_storage(context).await?;
             self.publish_filesystem_policy(context, "restore", &bound)
                 .await?;
             let directory = Arc::new(open_child(&session.root.handle, "native", true)?);

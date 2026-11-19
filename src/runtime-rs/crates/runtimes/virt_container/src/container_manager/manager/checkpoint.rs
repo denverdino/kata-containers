@@ -15,6 +15,7 @@ use common::{
 use tokio::time::Instant;
 
 use super::VirtContainerManager;
+use crate::snapshot::storage::BoundStoragePlan;
 
 #[derive(Default)]
 pub(super) struct CheckpointTasks {
@@ -104,7 +105,7 @@ impl VirtContainerManager {
         saved: &[crate::snapshot::memory::SavedTask],
         storage: &mut crate::snapshot::storage_descriptor::LoadedStorage,
         context: &CheckpointContext,
-    ) -> Result<()> {
+    ) -> Result<BoundStoragePlan> {
         let _create = tokio::time::timeout_at(context.deadline, self.create.lock()).await?;
         anyhow::ensure!(
             self.containers.read().await.is_empty(),
@@ -155,26 +156,30 @@ impl VirtContainerManager {
                 .insert(task.task_id.clone(), container);
             prepared?;
         }
-        self.restore_private_volumes(storage, context).await
+        let bound = self.restore_private_volumes(storage, context).await?;
+        budget(context)?;
+        bound.verify_current()?;
+        Ok(bound)
     }
 
     async fn restore_private_volumes(
         &self,
         storage: &mut crate::snapshot::storage_descriptor::LoadedStorage,
         context: &CheckpointContext,
-    ) -> Result<()> {
+    ) -> Result<BoundStoragePlan> {
         let bound = self.resolve_checkpoint_storage(context).await?;
         let destinations = bound
             .resources
-            .into_iter()
+            .iter()
             .filter(|resource| {
                 resource.declaration.kind == common::snapshot::operation::StorageKind::Volume
                     && resource.declaration.policy
                         == common::snapshot::operation::StoragePolicy::Private
             })
-            .map(|resource| (resource.declaration.id, resource.source))
+            .map(|resource| (resource.declaration.id.clone(), resource.source.clone()))
             .collect();
-        storage.restore_volumes(&destinations, context.deadline.into_std())
+        storage.restore_volumes(&destinations, context.deadline.into_std())?;
+        Ok(bound)
     }
 
     pub(crate) async fn prepare_cold_tasks(
@@ -358,7 +363,7 @@ impl VirtContainerManager {
     pub(crate) async fn resolve_checkpoint_storage(
         &self,
         context: &CheckpointContext,
-    ) -> Result<crate::snapshot::storage::BoundStoragePlan> {
+    ) -> Result<BoundStoragePlan> {
         budget(context)?;
         let containers = tokio::time::timeout_at(context.deadline, self.containers.read())
             .await
@@ -381,7 +386,7 @@ impl VirtContainerManager {
                     .await?,
             ));
         }
-        crate::snapshot::storage::BoundStoragePlan::resolve(
+        BoundStoragePlan::resolve(
             &context.operation.plan,
             &context.operation.task_ids,
             registered,
