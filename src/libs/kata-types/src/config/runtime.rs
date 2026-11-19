@@ -110,6 +110,12 @@ pub struct Runtime {
     #[serde(default)]
     pub sandbox_cgroup_only: bool,
 
+    /// Let the shim's supervisor remove the sandbox cgroup after reaping the shim.
+    /// The supervisor must start the shim in a sibling leaf of its delegated
+    /// cgroup v2 subtree and remove the sandbox leaf on exit, including failures.
+    #[serde(default)]
+    pub sandbox_cgroup_cleanup_by_supervisor: bool,
+
     /// If enabled, each vCPU thread will be pinned to a fixed host CPU.
     ///
     /// Pinning is only applied when the number of vCPU threads equals
@@ -446,6 +452,7 @@ internetworking_model = "macvtap"
 disable_new_netns = true
 sandbox_bind_mounts = []
 sandbox_cgroup_only = true
+sandbox_cgroup_cleanup_by_supervisor = true
 enable_vcpus_pinning = true
 enable_tracing = true
 jaeger_endpoint = "localhost:1234"
@@ -467,6 +474,7 @@ field_should_be_ignored = true
         assert!(config.runtime.disable_new_netns);
         assert_eq!(config.runtime.sandbox_bind_mounts.len(), 0);
         assert!(config.runtime.sandbox_cgroup_only);
+        assert!(config.runtime.sandbox_cgroup_cleanup_by_supervisor);
         assert!(config.runtime.enable_vcpus_pinning);
         assert!(config.runtime.enable_tracing);
         assert!(config.runtime.is_experiment_enabled("a"));

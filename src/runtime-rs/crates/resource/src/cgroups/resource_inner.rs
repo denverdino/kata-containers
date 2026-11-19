@@ -13,7 +13,7 @@ use std::process;
 use std::str::FromStr;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use cgroups::manager::is_systemd_cgroup;
 use cgroups::{CgroupPid, FreezerState, FsManager, Manager, SystemdManager};
 use hypervisor::{Hypervisor, VcpuThreadIds};
@@ -213,6 +213,7 @@ pub(crate) struct CgroupsResourceInner {
     sandbox_cgroup: CgroupManager,
     overhead_cgroup: Option<CgroupManager>,
     runtime_return_cgroup: Option<PathBuf>,
+    sandbox_cgroup_cleanup_by_supervisor: bool,
     /// User-facing config knob: whether vCPU pinning is allowed at all.
     /// Comes from TOML `enable_vcpus_pinning` or the per-pod annotation.
     enable_vcpus_pinning: bool,
@@ -370,6 +371,20 @@ impl CgroupsResourceInner {
             None
         };
 
+        if config.sandbox_cgroup_cleanup_by_supervisor {
+            let inherited = runtime_return_cgroup
+                .as_deref()
+                .context("supervised cleanup requires a separate inherited cgroup v2 leaf")?;
+            let sandbox = PathBuf::from(sandbox_cgroup.cgroup_path(None)?);
+            ensure!(
+                overhead_cgroup.is_none()
+                    && sandbox.parent().is_some_and(|parent| {
+                        parent != Path::new("/sys/fs/cgroup") && inherited.parent() == Some(parent)
+                    }),
+                "supervised cleanup requires one sandbox cgroup next to the inherited shim leaf"
+            );
+        }
+
         // The runtime is prioritized to be added to the overhead cgroup.
         let pid = CgroupPid::from(process::id() as u64);
         if let Some(overhead_cgroup) = overhead_cgroup.as_mut() {
@@ -395,6 +410,7 @@ impl CgroupsResourceInner {
             sandbox_cgroup,
             overhead_cgroup,
             runtime_return_cgroup,
+            sandbox_cgroup_cleanup_by_supervisor: config.sandbox_cgroup_cleanup_by_supervisor,
             enable_vcpus_pinning: config.enable_vcpus_pinning,
             is_vcpus_pinning_on: false,
             sandbox_cgroup_deleted: false,
@@ -412,6 +428,7 @@ impl CgroupsResourceInner {
             overhead_cgroup,
             // A separate cleanup process never entered the restored groups.
             runtime_return_cgroup: None,
+            sandbox_cgroup_cleanup_by_supervisor: false,
             enable_vcpus_pinning: config.enable_vcpus_pinning,
             is_vcpus_pinning_on: false,
             sandbox_cgroup_deleted: false,
@@ -680,6 +697,10 @@ impl CgroupsResourceInner {
     }
 
     pub(crate) async fn delete(&mut self) -> Result<()> {
+        // The supervisor removes the group once this shim can no longer use it.
+        if self.sandbox_cgroup_cleanup_by_supervisor {
+            return Ok(());
+        }
         let mut errors = Vec::new();
         let deadline = tokio::time::Instant::now() + DELETE_TIMEOUT;
         if !self.sandbox_cgroup_deleted {
@@ -841,6 +862,7 @@ mod tests {
             sandbox_cgroup: Box::new(FsManager::new("test_sandbox_cgroup_pinning").unwrap()),
             overhead_cgroup: None,
             runtime_return_cgroup: None,
+            sandbox_cgroup_cleanup_by_supervisor: false,
             enable_vcpus_pinning: enable_pinning,
             is_vcpus_pinning_on: false,
             sandbox_cgroup_deleted: false,
@@ -1068,6 +1090,7 @@ mod tests {
             path: String::new(),
             overhead_path: relative,
             sandbox_cgroup_only: false,
+            sandbox_cgroup_cleanup_by_supervisor: false,
             enable_vcpus_pinning: false,
         })
         .unwrap();

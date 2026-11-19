@@ -29,6 +29,7 @@ pub struct CgroupConfig {
     pub path: String,
     pub overhead_path: String,
     pub sandbox_cgroup_only: bool,
+    pub sandbox_cgroup_cleanup_by_supervisor: bool,
     pub enable_vcpus_pinning: bool,
 }
 
@@ -66,6 +67,9 @@ impl CgroupConfig {
             path,
             overhead_path,
             sandbox_cgroup_only,
+            sandbox_cgroup_cleanup_by_supervisor: toml_config
+                .runtime
+                .sandbox_cgroup_cleanup_by_supervisor,
             enable_vcpus_pinning,
         })
     }
@@ -84,6 +88,8 @@ impl CgroupConfig {
             path: path.clone(),
             overhead_path: overhead_path.clone(),
             sandbox_cgroup_only: state.sandbox_cgroup_only,
+            // Kata's separate delete process still cleans up restored state.
+            sandbox_cgroup_cleanup_by_supervisor: false,
             enable_vcpus_pinning: state.enable_vcpus_pinning,
         })
     }
