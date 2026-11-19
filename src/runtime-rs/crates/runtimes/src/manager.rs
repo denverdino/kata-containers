@@ -558,7 +558,7 @@ impl RuntimeHandlerManager {
             );
         }
         let inner = self.inner.clone();
-        if let Some(response) = crate::snapshot::replay_result(
+        let mut checkpoint_journal = match crate::snapshot::replay_result(
             &req,
             self.operation_gate.clone(),
             self.journal_io.clone(),
@@ -573,8 +573,12 @@ impl RuntimeHandlerManager {
         )
         .await?
         {
-            return Ok(response);
-        }
+            crate::snapshot::ResultLookup::Completed(response) => return Ok(response),
+            crate::snapshot::ResultLookup::CheckpointJournal(journal, permit) => {
+                Some((journal, permit))
+            }
+            crate::snapshot::ResultLookup::Absent => None,
+        };
         if let SandboxRequest::RestoreSandbox(restore) = &req {
             let options = restore.validate()?;
             let initialized = tokio::time::timeout_at(deadline, self.inner.read())
@@ -630,11 +634,21 @@ impl RuntimeHandlerManager {
                 .await;
             }
         }
-        let inner = tokio::time::timeout_at(deadline, self.inner.read())
-            .await
-            .map_err(|_| {
-                Error::SandboxOperationDeadline("waiting for runtime initialization".into())
-            })?;
+        let ready = checkpoint_journal
+            .as_ref()
+            .and_then(|_| self.inner.try_read().ok());
+        let inner = match ready {
+            Some(inner) => inner,
+            None => {
+                // Terminal queries must remain available while initialization waits.
+                drop(checkpoint_journal.take());
+                tokio::time::timeout_at(deadline, self.inner.read())
+                    .await
+                    .map_err(|_| {
+                        Error::SandboxOperationDeadline("waiting for runtime initialization".into())
+                    })?
+            }
+        };
         if tokio::time::Instant::now() >= deadline {
             return Err(Error::SandboxOperationDeadline(
                 "after waiting for runtime initialization".into(),
@@ -659,6 +673,7 @@ impl RuntimeHandlerManager {
                     self.journal_io.clone(),
                     request,
                     deadline,
+                    checkpoint_journal,
                 )
                 .await
             }
@@ -2473,6 +2488,7 @@ mod tests {
             manager.journal_io.clone(),
             request,
             deadline,
+            None,
         );
         tokio::pin!(executor);
         std::future::poll_fn(|context| {
@@ -2658,8 +2674,7 @@ mod tests {
                 );
                 assert!(manager.handler_sandbox_message(request).await.is_err());
                 assert_eq!(script.steps(), expected);
-                // A request that passed lookup before the first admission was
-                // published reaches this branch after waiting for its fence.
+                // The executor can observe a terminal rejection at admission.
                 let request = retryable_checkpoint(root.path(), "suspend");
                 let SandboxRequest::CheckpointSandbox(request) = request else {
                     unreachable!()
@@ -2678,7 +2693,8 @@ mod tests {
                     manager.operation_gate.clone(),
                     manager.journal_io.clone(),
                     request,
-                    tokio::time::Instant::now() + std::time::Duration::from_secs(60)
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+                    None,
                 )
                 .await
                 .is_err());

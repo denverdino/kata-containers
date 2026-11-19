@@ -22,7 +22,7 @@ use common::{
     types::{CheckpointSandboxRequest, SandboxRequest, SandboxResponse},
     CheckpointContext, CheckpointRestoreRuntime,
 };
-use tokio::{task::JoinHandle, time::Instant};
+use tokio::{sync::OwnedSemaphorePermit, task::JoinHandle, time::Instant};
 
 const CLEANUP_BUDGET: Duration = Duration::from_secs(20);
 
@@ -35,13 +35,19 @@ fn capture_phase(identity: &OperationIdentity, phase: &str, started: Instant) {
     );
 }
 
+pub(crate) enum ResultLookup {
+    Completed(SandboxResponse),
+    CheckpointJournal(OperationJournal, OwnedSemaphorePermit),
+    Absent,
+}
+
 pub(crate) async fn replay_result(
     req: &SandboxRequest,
     gate: Arc<OperationGate>,
     journal_io: Arc<tokio::sync::Semaphore>,
     deadline: Instant,
     active_runtime: impl FnOnce() -> Result<Option<CheckpointRestoreRuntime>> + Send + 'static,
-) -> Result<Option<SandboxResponse>> {
+) -> Result<ResultLookup> {
     use common::snapshot::{OPERATION_ID_OPTION, STORAGE_PLAN_OPTION};
 
     let query = match req {
@@ -51,10 +57,10 @@ pub(crate) async fn replay_result(
     let (identity, plan_path, mut task_ids, prepare) = match req {
         SandboxRequest::CheckpointSandbox(request) => {
             if !request.options.contains_key(OPERATION_ID_OPTION) {
-                return Ok(None);
+                return Ok(ResultLookup::Absent);
             }
             let Some(plan) = request.options.get(STORAGE_PLAN_OPTION) else {
-                return Ok(None);
+                return Ok(ResultLookup::Absent);
             };
             (
                 if query {
@@ -78,10 +84,10 @@ pub(crate) async fn replay_result(
         }
         SandboxRequest::RestoreSandbox(request) => {
             if !request.options.contains_key(OPERATION_ID_OPTION) {
-                return Ok(None);
+                return Ok(ResultLookup::Absent);
             }
             let Some(plan) = request.options.get(STORAGE_PLAN_OPTION) else {
-                return Ok(None);
+                return Ok(ResultLookup::Absent);
             };
             (
                 OperationIdentity::restore(request)?,
@@ -106,27 +112,27 @@ pub(crate) async fn replay_result(
         .await
         .map_err(|_| Error::SandboxOperationDeadline("waiting for terminal-result reader".into()))?
         .context("terminal-result reader is closed")?;
-    let replay = tokio::task::spawn_blocking(move || -> Result<Option<SandboxResponse>> {
-        let _permit = permit;
+    let replay = tokio::task::spawn_blocking(move || -> Result<ResultLookup> {
         let input_root = plan_path.parent().context("storage plan has no parent")?;
-        let missing = || {
-            if query {
-                Err(Error::SandboxOperationNotFound(identity.operation_id.clone()).into())
-            } else {
-                Ok(None)
-            }
-        };
         let started = Instant::now();
         let journal = OperationJournal::open_existing(input_root, &identity.sandbox_id)?;
         let record = match &journal {
             Some(journal) => journal.get(&identity.operation_id)?,
             None => None,
         };
-        if identity.kind != OperationKind::Restore && !query {
+        let checkpoint = identity.kind != OperationKind::Restore && !query;
+        if checkpoint {
             capture_phase(&identity, "lookup", started);
         }
+        let pending = || match journal {
+            Some(journal) if checkpoint => ResultLookup::CheckpointJournal(journal, permit),
+            _ => ResultLookup::Absent,
+        };
         let Some(record) = record else {
-            return missing();
+            if query {
+                return Err(Error::SandboxOperationNotFound(identity.operation_id.clone()).into());
+            }
+            return Ok(pending());
         };
         let matches = if query {
             record.identity.sandbox_id == identity.sandbox_id
@@ -149,7 +155,7 @@ pub(crate) async fn replay_result(
                 )
                 .into());
             }
-            return Ok(None);
+            return Ok(pending());
         }
         if record.identity.kind == OperationKind::Restore
             && record.outcome == Some(Outcome::Activated)
@@ -173,7 +179,7 @@ pub(crate) async fn replay_result(
             )
             .into());
         }
-        terminal_response(record, "the operation failed").map(Some)
+        terminal_response(record, "the operation failed").map(ResultLookup::Completed)
     });
     tokio::time::timeout_at(deadline, replay)
         .await
@@ -648,16 +654,25 @@ pub(crate) async fn checkpoint(
     journal_io: Arc<tokio::sync::Semaphore>,
     request: CheckpointSandboxRequest,
     deadline: Instant,
+    existing: Option<(OperationJournal, OwnedSemaphorePermit)>,
 ) -> Result<SandboxResponse> {
     let identity = OperationIdentity::checkpoint(&request)?;
     let plan_path = request
         .validate()?
         .storage_plan
         .context("checkpoint requires storage-plan")?;
-    let journal_permit = tokio::time::timeout_at(deadline, journal_io.acquire_owned())
-        .await
-        .map_err(|_| Error::SandboxOperationDeadline("waiting for checkpoint journal IO".into()))?
-        .context("checkpoint journal IO is closed")?;
+    let (existing, journal_permit) = match existing {
+        Some((journal, permit)) => (Some(journal), permit),
+        None => {
+            let permit = tokio::time::timeout_at(deadline, journal_io.acquire_owned())
+                .await
+                .map_err(|_| {
+                    Error::SandboxOperationDeadline("waiting for checkpoint journal IO".into())
+                })?
+                .context("checkpoint journal IO is closed")?;
+            (None, permit)
+        }
+    };
     let fence = gate.begin(&identity.operation_id, deadline).await?;
     let handle = tokio::runtime::Handle::current();
     let worker = tokio::task::spawn_blocking(move || {
@@ -667,8 +682,15 @@ pub(crate) async fn checkpoint(
                 .parent()
                 .context("storage plan has no parent")?;
             let started = Instant::now();
-            let mut journal = OperationJournal::open(input_root, &identity.sandbox_id)?;
-            capture_phase(&identity, "open", started);
+            let phase = if existing.is_some() { "reuse" } else { "open" };
+            let mut journal = match existing {
+                Some(mut journal) => {
+                    journal.prepare_admission()?;
+                    journal
+                }
+                None => OperationJournal::open(input_root, &identity.sandbox_id)?,
+            };
+            capture_phase(&identity, phase, started);
             let remaining = deadline.saturating_duration_since(Instant::now());
             let end = unix_ms()?
                 .checked_add(remaining.as_millis().try_into()?)

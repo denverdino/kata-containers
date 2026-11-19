@@ -410,6 +410,7 @@ impl OperationRecord {
 /// callers must supervise it on a blocking task and retain the operation fence.
 pub struct OperationJournal {
     input_root: PinnedPathBuf,
+    operations: PinnedPathBuf,
     root: PinnedPathBuf,
     results: PinnedPathBuf,
     _lock: Flock<File>,
@@ -473,6 +474,7 @@ impl OperationJournal {
         }
         Ok(Some(Self {
             input_root,
+            operations,
             root,
             results,
             _lock: lock,
@@ -511,22 +513,52 @@ impl OperationJournal {
         }
         let mut journal = Self {
             input_root: root_input,
+            operations,
             root,
             results,
             _lock: lock,
             poisoned: false,
         };
-        if journal.active()?.is_none()
-            && !has_operation_records(&journal.root, Some(&journal.results))?
-        {
+        journal.initialize_active()?;
+        Ok(journal)
+    }
+
+    /// An existing journal is already locked and synced by `open_existing`.
+    pub fn prepare_admission(&mut self) -> Result<()> {
+        for pinned in [
+            &self.input_root,
+            &self.operations,
+            &self.root,
+            &self.results,
+        ] {
+            let current = PinnedPathBuf::from_path(pinned.target())?;
+            private_directory(&current)?;
+            let (expected, found) = (pinned.metadata()?, current.metadata()?);
+            ensure!(
+                expected.dev() == found.dev() && expected.ino() == found.ino(),
+                "operation journal directory changed during lookup"
+            );
+        }
+        let expected = self._lock.metadata()?;
+        let found = fs::symlink_metadata(self.root.as_path().join("lock"))?;
+        ensure!(
+            found.is_file() && expected.dev() == found.dev() && expected.ino() == found.ino(),
+            "operation journal lock changed during lookup"
+        );
+        probe_noreplace(&self.results)?;
+        self.initialize_active()
+    }
+
+    fn initialize_active(&mut self) -> Result<()> {
+        if self.active()?.is_none() && !has_operation_records(&self.root, Some(&self.results))? {
             // A durable empty predecessor distinguishes interrupted first
             // admission from a missing or corrupted execution index.
-            journal.write_active(&ActiveOperation {
+            self.write_active(&ActiveOperation {
                 operation_id: String::new(),
                 sequence: 0,
             })?;
         }
-        Ok(journal)
+        Ok(())
     }
 
     pub fn get(&self, operation_id: &str) -> Result<Option<OperationRecord>> {
@@ -1820,6 +1852,26 @@ mod tests {
             .unwrap();
         assert_eq!(record.plan.activation_id, "activation-1");
         assert!(!input.join(".kata-snapshot-operations").exists());
+    }
+
+    #[test]
+    fn snapshot_journal_admission_rejects_replaced_lookup_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let _plan = write_plan(root.path());
+        drop(OperationJournal::open(root.path(), "sandbox").unwrap());
+        let mut journal = OperationJournal::open_existing(root.path(), "sandbox")
+            .unwrap()
+            .unwrap();
+        journal.prepare_admission().unwrap();
+
+        let lock = root.path().join(".kata-snapshot-operations/sandbox/lock");
+        fs::rename(&lock, lock.with_extension("old")).unwrap();
+        File::create(&lock).unwrap();
+        assert!(journal
+            .prepare_admission()
+            .unwrap_err()
+            .to_string()
+            .contains("operation journal lock changed"));
     }
 
     #[test]
